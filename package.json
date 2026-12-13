@@ -1,0 +1,33 @@
+{
+  "name": "comet-serial-studio",
+  "version": "0.3.0",
+  "description": "Comet 串口工作台 - Electron 桌面端",
+  "author": "Comet",
+  "main": "out/main/index.js",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.js",
+    "typecheck": "tsc -p tsconfig.main.json --noEmit",
+    "rebuild": "electron-rebuild -f -w serialport",
+    "dev": "npm run build && node scripts/dev.js",
+    "start": "electron .",
+    "dist": "npm run build && electron-builder --win",
+    "dist:portable": "npm run build && electron-builder --win portable"
+  },
+  "dependencies": {
+    "koffi": "^2.16.4",
+    "serialport": "^12.0.0"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "^4.2.1",
+    "@types/node": "^18.19.0",
+    "electron": "28.3.3",
+    "electron-builder": "^24.13.3",
+    "typescript": "^5.7.2"
+  },
+  "allowScripts": {
+    "electron@28.3.3": true,
+    "@serialport/bindings-cpp@12.0.1": false,
+    "koffi@2.16.4": false
+  }
+}

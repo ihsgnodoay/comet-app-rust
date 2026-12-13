@@ -1,0 +1,32 @@
+appId: com.comet.serialstudio
+productName: Comet 串口工作台
+directories:
+  output: release
+  buildResources: build
+files:
+  - out/**/*
+  - package.json
+  # MockSerial 仅作为源码级测试夹具（smoke-test 直接 require），不进入正式安装包
+  - "!out/main/MockSerial.js"
+  - "!out/main/MockSerial.js.map"
+asar: true
+# serialport / koffi 都带 N-API 预编译二进制，无需在打包时再次 node-gyp 重建
+npmRebuild: false
+asarUnpack:
+  - node_modules/serialport/**
+  - node_modules/@serialport/**
+win:
+  icon: build/icon.ico
+  files:
+    - "!node_modules/koffi/build/koffi/!(win32_${arch})/**/*"
+    - "!node_modules/@serialport/bindings-cpp/prebuilds/!(win32-${arch})/**/*"
+  target:
+    - nsis
+    - portable
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  artifactName: Comet-Serial-Studio-Setup-${version}-${arch}.${ext}
+portable:
+  artifactName: Comet-Serial-Studio-Portable-${version}-${arch}.${ext}
