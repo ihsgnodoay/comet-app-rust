@@ -9,7 +9,7 @@ use comet_core::{
 };
 use comet_serial::{serial_ports, Modem, Reply, SerialHost};
 use gpui::{
-    anchored, deferred, div, point, prelude::*, px, rgb, rgba, AnchoredPositionMode, ClipboardItem,
+    deferred, div, prelude::*, px, rgb, rgba, ClipboardItem,
     Context, Entity, MouseButton, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
     WindowControlArea, uniform_list,
 };
@@ -18,6 +18,11 @@ use gpui_ce_elements::editable_text::{text_input, EditableTextState, StringStora
 use crate::theme::{self, Palette};
 
 const BAUDS: &[u32] = &[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
+const TITLE_CONTROL_H: f32 = 32.;
+const TAB_COLORS: &[u32] = &[
+    0x3B8CFF, 0x21B568, 0xF25E61, 0xFFD166, 0xAC9CFF, 0x6FD3E8, 0xFF7AAB, 0xF0A24B,
+    0x5ADB9B, 0xC08BFF, 0xFF8A5B, 0x7DFFC3, 0xF07178, 0x84CBFF, 0xE6C36A, 0xB9A6FF,
+];
 const ENCODINGS: &[(ReceiveEncoding, &str)] = &[
     (ReceiveEncoding::Auto, "自动"),
     (ReceiveEncoding::Utf8, "UTF-8"),
@@ -58,6 +63,8 @@ pub struct Studio {
     ports: PortTable,
     links: HashMap<String, Link>,
     order: Vec<String>,
+    tab_colors: HashMap<String, u32>,
+    tab_color_nonce: u32,
     layout: Layout,
     next_pane: u64,
     focused: u64,
@@ -97,6 +104,7 @@ enum Picker {
     Parity,
     Flow,
     Encoding,
+    Font,
 }
 
 impl Studio {
@@ -134,6 +142,8 @@ impl Studio {
             ports: PortTable::default(),
             links: HashMap::new(),
             order: Vec::new(),
+            tab_colors: HashMap::new(),
+            tab_color_nonce: tab_color_nonce(),
             layout: Layout::pane(1, None),
             next_pane: 2,
             focused: 1,
@@ -268,6 +278,7 @@ impl Studio {
         } else {
             let id = self.sessions.create(name.clone());
             self.order.push(id.clone());
+            self.assign_tab_color(&id);
             self.layout = self.layout.set_session(self.focused, Some(id.clone()));
             self.draft = false;
             self.nav_hidden = self.settings.nav_hidden;
@@ -418,6 +429,38 @@ impl Studio {
         }
     }
 
+    fn assign_tab_color(&mut self, id: &str) {
+        if self.tab_colors.contains_key(id) {
+            return;
+        }
+        let color = self.pick_tab_color();
+        self.tab_colors.insert(id.to_string(), color);
+    }
+
+    fn pick_tab_color(&mut self) -> u32 {
+        let used: Vec<u32> = self.tab_colors.values().copied().collect();
+        let count = TAB_COLORS.len();
+        let start = (self.tab_color_nonce as usize) % count;
+        self.tab_color_nonce = self.tab_color_nonce.wrapping_mul(1664525).wrapping_add(1013904223);
+        if self.tab_color_nonce == 0 {
+            self.tab_color_nonce = 1;
+        }
+        for step in 0..count {
+            let color = TAB_COLORS[(start + step) % count];
+            if !used.contains(&color) {
+                return color;
+            }
+        }
+        let offset = self.tab_color_nonce % 360;
+        for step in 0..360u32 {
+            let color = hue_color(offset.wrapping_add(step.wrapping_mul(24)) % 360);
+            if !used.contains(&color) {
+                return color;
+            }
+        }
+        TAB_COLORS[start]
+    }
+
     fn close_session(&mut self, session: &str) {
         if let Some(link) = self.links.remove(session) {
             link.host.shutdown();
@@ -425,6 +468,7 @@ impl Studio {
         self.ports.disconnect(session);
         self.sessions.remove(session);
         self.order.retain(|id| id != session);
+        self.tab_colors.remove(session);
         let panes: Vec<u64> = self.layout.panes().into_iter().filter(|(_, id)| id.as_deref() == Some(session)).map(|(pane, _)| pane).collect();
         for pane in panes {
             self.layout = self.layout.set_session(pane, None);
@@ -501,15 +545,32 @@ impl Studio {
             .flex()
             .items_center()
             .gap(px(8.))
-            .px(px(12.))
+            .pl(px(12.))
+            .pr(px(8.))
             .bg(rgb(theme.bg1))
             .id("titlebar");
-        bar = bar.child(self.tool_button("nav-toggle", theme, ToolIcon::PanelLeft, !self.nav_hidden, true, cx.listener(|studio, _, _, cx| {
-            studio.nav_hidden = !studio.nav_hidden;
-            studio.settings.nav_hidden = studio.nav_hidden;
-            studio.save();
-            cx.notify();
-        })));
+        let linked = studio_connected(self);
+        let wave = if linked { theme.ok } else { theme.err };
+        bar = bar.child(
+            div()
+                .id("nav-toggle")
+                .size(px(TITLE_CONTROL_H))
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(rgba((wave << 8) | 0x33))
+                .hover(|style| style.bg(rgba((wave << 8) | 0x55)))
+                .child(pulse_icon(rgb(wave)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|studio, _, _, cx| {
+                    studio.nav_hidden = !studio.nav_hidden;
+                    studio.settings.nav_hidden = studio.nav_hidden;
+                    studio.save();
+                    cx.notify();
+                })),
+        );
         let mut drag = div()
             .id("title-drag")
             .flex()
@@ -519,31 +580,44 @@ impl Studio {
             .h_full()
             .window_control_area(WindowControlArea::Drag);
         for id in &self.order {
-            let active = self.focused_session().as_deref() == Some(id.as_str());
             let name = self.sessions.name(id).unwrap_or("会话").to_string();
             let session = id.clone();
             let session_menu = id.clone();
             let session_close = id.clone();
             let connected = self.links.contains_key(id);
+            let fill = self.tab_colors.get(id).copied().unwrap_or(0x3B8CFF);
             drag = drag.child(
                 div()
                     .id(SharedString::from(format!("tab-{id}")))
                     .flex()
                     .items_center()
+                    .justify_center()
                     .gap(px(6.))
-                    .h(px(28.))
+                    .h(px(TITLE_CONTROL_H))
+                    .min_h(px(TITLE_CONTROL_H))
+                    .max_h(px(TITLE_CONTROL_H))
                     .px(px(8.))
                     .rounded(px(7.))
-                    .bg(rgb(if active { theme.bg3 } else { theme.bg1 }))
-                    .border_1()
-                    .border_color(rgba(if active { theme.acc } else { theme.line } << 8 | 0xff))
+                    .bg(rgba((fill << 8) | 0x33))
                     .cursor_pointer()
                     .child(div().size(px(6.)).rounded_full().bg(rgb(if connected { theme.ok } else { theme.t3 })))
-                    .child(div().text_size(px(12.)).child(name))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .line_height(px(12.))
+                            .child(name),
+                    )
                     .child(
                         div()
                             .id(SharedString::from(format!("tab-x-{id}")))
-                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .line_height(px(12.))
                             .child("×")
                             .on_mouse_down(MouseButton::Left, cx.listener(move |studio, _, _, cx| {
                                 studio.close_session(&session_close);
@@ -568,7 +642,12 @@ impl Studio {
         drag = drag.child(
             div()
                 .id("tab-add")
-                .size(px(28.))
+                .w(px(TITLE_CONTROL_H))
+                .h(px(TITLE_CONTROL_H))
+                .min_w(px(TITLE_CONTROL_H))
+                .max_w(px(TITLE_CONTROL_H))
+                .min_h(px(TITLE_CONTROL_H))
+                .max_h(px(TITLE_CONTROL_H))
                 .rounded(px(7.))
                 .flex()
                 .items_center()
@@ -597,21 +676,6 @@ impl Studio {
             studio.save();
             cx.notify();
         })));
-        bar = bar.child(self.tool_button("theme-toggle", theme, ToolIcon::Sun, self.themes_open, false, cx.listener(|studio, _, _, cx| {
-            studio.themes_open = true;
-            studio.insp_hidden = false;
-            cx.notify();
-        })));
-        bar = bar.child(self.tool_button("overview-toggle", theme, ToolIcon::Gear, !self.themes_open && !self.insp_hidden, false, cx.listener(|studio, _, _, cx| {
-            studio.themes_open = false;
-            studio.insp_hidden = false;
-            cx.notify();
-        })));
-        bar = bar.child(self.tool_button("font-toggle", theme, ToolIcon::Sliders, false, false, cx.listener(|studio, _, _, cx| {
-            studio.settings.font_size = if studio.settings.font_size >= 16 { 12 } else { studio.settings.font_size + 2 };
-            studio.save();
-            cx.notify();
-        })));
         bar = bar.child(self.win_button("win-min", theme, WinGlyph::Min, WindowControlArea::Min, cx.listener(|_, _, window, _| window.minimize_window())));
         bar = bar.child(self.win_button("win-max", theme, WinGlyph::Max, WindowControlArea::Max, cx.listener(|_, _, window, _| window.zoom_window())));
         bar = bar.child(self.win_button("win-close", theme, WinGlyph::Close, WindowControlArea::Close, cx.listener(|_, _, window, _| window.remove_window())));
@@ -624,7 +688,9 @@ impl Studio {
             .id(id)
             .window_control_area(area)
             .w(px(40.))
-            .h(px(32.))
+            .h(px(TITLE_CONTROL_H))
+            .min_h(px(TITLE_CONTROL_H))
+            .max_h(px(TITLE_CONTROL_H))
             .flex()
             .items_center()
             .justify_center()
@@ -641,9 +707,10 @@ impl Studio {
         let color = if on { theme.t1 } else { theme.t2 };
         let mut button = div()
             .id(id)
-            .size(px(28.))
-            .mx(px(2.))
-            .rounded(px(7.))
+            .size(px(TITLE_CONTROL_H))
+            .min_h(px(TITLE_CONTROL_H))
+            .max_h(px(TITLE_CONTROL_H))
+            .rounded(px(8.))
             .flex()
             .items_center()
             .justify_center()
@@ -665,6 +732,8 @@ impl Studio {
         }
         let query = self.search.read(cx).as_str().to_lowercase();
         let count = self.settings.devices.len();
+        let linked = studio_connected(self);
+        let wave = if linked { theme.ok } else { theme.err };
         let mut side = div()
             .w(px(332.))
             .h_full()
@@ -688,12 +757,11 @@ impl Studio {
                     div()
                         .size(px(32.))
                         .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(theme.err))
+                        .bg(rgba((wave << 8) | 0x33))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(pulse_icon(rgb(theme.err))),
+                        .child(pulse_icon(rgb(wave))),
                 )
                 .child(
                     div()
@@ -859,6 +927,7 @@ impl Studio {
                     .py(px(5.))
                     .rounded(px(6.))
                     .flex()
+                    .items_center()
                     .gap(px(6.))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme.bg2)))
@@ -1107,15 +1176,12 @@ impl Studio {
         );
         if open {
             anchor = anchor.child(deferred(
-                anchored()
-                    .position_mode(AnchoredPositionMode::Local)
-                    .snap_to_window()
-                    .offset(point(px(0.), px(36.)))
-                    .child(
-                        self.picker_list(theme, picker, cx)
-                            .w(px(168.))
-                            .shadow(vec![gpui::BoxShadow::new(px(0.), px(8.), rgba(0x00000080)).blur_radius(px(24.))]),
-                    ),
+                self.picker_list(theme, picker, cx)
+                    .absolute()
+                    .top(px(34.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .shadow(vec![gpui::BoxShadow::new(px(0.), px(8.), rgba(0x00000080)).blur_radius(px(24.))]),
             ));
         }
         field.child(anchor)
@@ -1200,6 +1266,28 @@ impl Studio {
                         studio.picker = None;
                         cx.notify();
                     })));
+                }
+            }
+            Picker::Font => {
+                for (id, name) in theme::FONTS {
+                    let key = (*id).to_string();
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("font-opt-{id}")))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .cursor_pointer()
+                            .font_family(*name)
+                            .hover(|style| style.bg(rgb(theme.bg3)))
+                            .child(*name)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |studio, _, _, cx| {
+                                studio.settings.font = key.clone();
+                                studio.save();
+                                studio.picker = None;
+                                cx.notify();
+                            })),
+                    );
                 }
             }
         }
@@ -1710,55 +1798,130 @@ impl Studio {
     }
 
     fn font_block(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let mut block = div().px(px(12.)).pb(px(8.)).flex().flex_col().gap(px(6.));
+        let mut block = div().flex().flex_col().gap(px(8.));
         block = block.child(
             div()
+                .id("font-toggle")
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .justify_between()
                 .cursor_pointer()
-                .child(if self.font_open { "字体 ▾" } else { "字体 ▸" })
-                .id(1026).on_click(cx.listener(|studio, _, _, cx| {
+                .text_size(px(12.))
+                .text_color(rgb(theme.t1))
+                .child("字体")
+                .child(if self.font_open { chevron_down(rgb(theme.t3)) } else { chevron_right(rgb(theme.t3)) })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|studio, _, _, cx| {
                     studio.font_open = !studio.font_open;
                     studio.settings.font_collapsed = !studio.font_open;
+                    studio.picker = None;
                     studio.save();
                     cx.notify();
                 })),
         );
         if self.font_open {
-            for (id, name) in theme::FONTS {
-                let key = *id;
-                let on = self.settings.font == key;
-                block = block.child(
-                    div()
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded(px(6.))
-                        .bg(rgb(if on { theme.bg3 } else { theme.bg2 }))
-                        .cursor_pointer()
-                        .font_family(*name)
-                        .child(*name)
-                        .id(SharedString::from(format!("font-{key}")))
-                        .on_click(cx.listener(move |studio, _, _, cx| {
-                            studio.settings.font = key.into();
-                            studio.save();
-                            cx.notify();
-                        })),
-                );
-            }
-            block = block.child(
-                div().flex().gap(px(8.)).items_center()
-                    .child(div().child(format!("{} px", self.settings.font_size)))
-                    .child(self.icon_button("font-smaller", theme, "A-", cx.listener(|studio, _, _, cx| {
+            block = block.child(self.font_menu(theme, cx));
+            block = block.child(self.font_size_row(theme, cx));
+        }
+        block
+    }
+
+    fn font_menu(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let open = self.picker == Some(Picker::Font);
+        let name = theme::font_family(&self.settings.font).to_string();
+        let mut anchor = div().relative().w_full().child(
+            div()
+                .id("font-menu")
+                .h(px(36.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .bg(rgb(theme.bg0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .text_size(px(13.))
+                .child(name)
+                .child(chevron_down(rgb(theme.t3)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|studio, _, _, cx| {
+                    studio.picker = if studio.picker == Some(Picker::Font) { None } else { Some(Picker::Font) };
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+        );
+        if open {
+            anchor = anchor.child(deferred(
+                self.picker_list(theme, Picker::Font, cx)
+                    .absolute()
+                    .top(px(38.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .shadow(vec![gpui::BoxShadow::new(px(0.), px(8.), rgba(0x00000080)).blur_radius(px(24.))]),
+            ));
+        }
+        anchor
+    }
+
+    fn font_size_row(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_size(px(12.)).text_color(rgb(theme.t1)).child("字号"))
+            .child(
+                div()
+                    .h(px(28.))
+                    .px(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme.bg0))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(self.font_step("font-smaller", theme, "−", cx.listener(|studio, _, _, cx| {
                         studio.settings.font_size = studio.settings.font_size.saturating_sub(1).max(10);
                         studio.save();
                         cx.notify();
                     })))
-                    .child(self.icon_button("font-larger", theme, "A+", cx.listener(|studio, _, _, cx| {
+                    .child(
+                        div()
+                            .min_w(px(36.))
+                            .h(px(24.))
+                            .px(px(8.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme.bg2))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.))
+                            .child(self.settings.font_size.to_string()),
+                    )
+                    .child(self.font_step("font-larger", theme, "+", cx.listener(|studio, _, _, cx| {
                         studio.settings.font_size = (studio.settings.font_size + 1).min(20);
                         studio.save();
                         cx.notify();
                     }))),
-            );
-        }
-        block
+            )
+    }
+
+    fn font_step(&self, id: &'static str, theme: &Palette, label: &'static str, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .w(px(28.))
+            .h(px(24.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(14.))
+            .text_color(rgb(theme.t2))
+            .hover(|style| style.bg(rgb(theme.bg3)).text_color(rgb(theme.t1)))
+            .child(label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(handler)
     }
 
     fn context_menu(&self, theme: &Palette, x: gpui::Pixels, y: gpui::Pixels, session: String, cx: &mut Context<Self>) -> gpui::Div {
@@ -1966,12 +2129,8 @@ fn format_uptime(ms: u64) -> String {
 }
 
 enum ToolIcon {
-    PanelLeft,
     PanelRight,
     PanelBottom,
-    Sun,
-    Gear,
-    Sliders,
 }
 
 enum WinGlyph {
@@ -1983,12 +2142,8 @@ enum WinGlyph {
 fn tool_icon(icon: ToolIcon, color: u32) -> gpui::Div {
     let mark = rgb(color);
     match icon {
-        ToolIcon::PanelLeft => panel_icon(mark, true, false),
         ToolIcon::PanelRight => panel_icon(mark, false, false),
         ToolIcon::PanelBottom => panel_icon(mark, false, true),
-        ToolIcon::Sun => sun_icon(mark),
-        ToolIcon::Gear => gear_icon(mark),
-        ToolIcon::Sliders => sliders_icon(mark),
     }
 }
 
@@ -2003,49 +2158,6 @@ fn panel_icon(mark: gpui::Rgba, left: bool, bottom: bool) -> gpui::Div {
     };
     icon = icon.child(bar);
     icon
-}
-
-fn sun_icon(mark: gpui::Rgba) -> gpui::Div {
-    let mut icon = div()
-        .size(px(14.))
-        .relative()
-        .child(div().absolute().left(px(4.)).top(px(4.)).size(px(6.)).rounded_full().border_1().border_color(mark));
-    for (x, y) in [(6.0, 0.0), (6.0, 12.0), (0.0, 6.0), (12.0, 6.0)] {
-        icon = icon.child(div().absolute().left(px(x)).top(px(y)).size(px(2.)).rounded_full().bg(mark));
-    }
-    icon
-}
-
-fn gear_icon(mark: gpui::Rgba) -> gpui::Div {
-    div()
-        .size(px(14.))
-        .relative()
-        .child(div().absolute().left(px(3.)).top(px(3.)).size(px(8.)).rounded_full().border_1().border_color(mark))
-        .child(div().absolute().left(px(6.)).top(px(1.)).w(px(2.)).h(px(3.)).bg(mark))
-        .child(div().absolute().left(px(6.)).bottom(px(1.)).w(px(2.)).h(px(3.)).bg(mark))
-        .child(div().absolute().left(px(1.)).top(px(6.)).w(px(3.)).h(px(2.)).bg(mark))
-        .child(div().absolute().right(px(1.)).top(px(6.)).w(px(3.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(6.)).top(px(6.)).size(px(2.)).rounded_full().bg(mark))
-}
-
-fn sliders_icon(mark: gpui::Rgba) -> gpui::Div {
-    div()
-        .w(px(14.))
-        .h(px(12.))
-        .flex()
-        .flex_col()
-        .justify_between()
-        .child(slider_row(mark, 1.))
-        .child(slider_row(mark, 8.))
-        .child(slider_row(mark, 4.))
-}
-
-fn slider_row(mark: gpui::Rgba, knob: f32) -> gpui::Div {
-    div()
-        .h(px(4.))
-        .relative()
-        .child(div().absolute().left(px(0.)).right(px(0.)).top(px(1.)).h(px(1.)).bg(mark))
-        .child(div().absolute().left(px(knob)).top(px(0.)).size(px(4.)).rounded_full().bg(mark))
 }
 
 fn win_glyph(glyph: WinGlyph, color: u32) -> gpui::Div {
@@ -2075,7 +2187,20 @@ fn picker_key(picker: Picker) -> &'static str {
         Picker::Parity => "parity",
         Picker::Flow => "flow",
         Picker::Encoding => "encoding",
+        Picker::Font => "font",
     }
+}
+
+fn chevron_right(mark: gpui::Rgba) -> gpui::Div {
+    div()
+        .w(px(6.))
+        .h(px(10.))
+        .relative()
+        .child(div().absolute().left(px(0.)).top(px(0.)).size(px(2.)).rounded_full().bg(mark))
+        .child(div().absolute().left(px(0.)).bottom(px(0.)).size(px(2.)).rounded_full().bg(mark))
+        .child(div().absolute().left(px(2.)).top(px(2.)).size(px(2.)).rounded_full().bg(mark))
+        .child(div().absolute().left(px(2.)).bottom(px(2.)).size(px(2.)).rounded_full().bg(mark))
+        .child(div().absolute().left(px(4.)).top(px(4.)).size(px(2.)).rounded_full().bg(mark))
 }
 
 fn chevron_down(mark: gpui::Rgba) -> gpui::Div {
@@ -2124,12 +2249,22 @@ fn plug_icon(mark: gpui::Rgba) -> gpui::Div {
 
 fn zap_icon(mark: gpui::Rgba) -> gpui::Div {
     div()
-        .w(px(8.))
-        .h(px(12.))
+        .w(px(10.))
+        .h(px(14.))
         .relative()
-        .child(div().absolute().left(px(3.)).top(px(0.)).w(px(2.)).h(px(5.)).bg(mark))
-        .child(div().absolute().left(px(1.)).top(px(4.)).w(px(6.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(3.)).top(px(6.)).w(px(2.)).h(px(6.)).bg(mark))
+        .child(div().absolute().left(px(6.)).top(px(0.)).w(px(2.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(5.)).top(px(1.)).w(px(3.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(4.)).top(px(2.)).w(px(3.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(3.)).top(px(3.)).w(px(3.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(2.)).top(px(4.)).w(px(3.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(1.)).top(px(5.)).w(px(2.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(4.)).top(px(5.)).w(px(6.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(0.)).top(px(6.)).w(px(5.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(7.)).top(px(6.)).w(px(2.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(3.)).top(px(8.)).w(px(2.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(5.)).top(px(8.)).w(px(2.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(3.)).top(px(10.)).w(px(4.)).h(px(2.)).bg(mark))
+        .child(div().absolute().left(px(3.)).top(px(12.)).w(px(2.)).h(px(2.)).bg(mark))
 }
 
 fn plus_icon(mark: gpui::Rgba) -> gpui::Div {
@@ -2146,6 +2281,32 @@ fn refresh_icon(mark: gpui::Rgba) -> gpui::Div {
         .relative()
         .child(div().absolute().left(px(1.)).top(px(1.)).size(px(10.)).rounded_full().border_1().border_color(mark))
         .child(div().absolute().right(px(0.)).top(px(0.)).size(px(3.)).rounded_full().bg(mark))
+}
+
+fn tab_color_nonce() -> u32 {
+    let tick = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u32)
+        .unwrap_or(1);
+    let mixed = tick.wrapping_mul(1664525).wrapping_add(1013904223);
+    if mixed == 0 { 1 } else { mixed }
+}
+
+fn hue_color(hue: u32) -> u32 {
+    let h = (hue % 360) as f32;
+    let c = 0.95 * 0.75;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = 0.95 - c;
+    let (r, g, b) = match hue % 360 {
+        0..=59 => (c, x, 0.0),
+        60..=119 => (x, c, 0.0),
+        120..=179 => (0.0, c, x),
+        180..=239 => (0.0, x, c),
+        240..=299 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let channel = |value: f32| ((value + m) * 255.0).round() as u32;
+    (channel(r) << 16) | (channel(g) << 8) | channel(b)
 }
 
 fn settings_path() -> PathBuf {
