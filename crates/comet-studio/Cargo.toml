@@ -1,0 +1,19 @@
+[package]
+name = "comet-studio"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+comet-core = { path = "../comet-core" }
+comet-serial = { path = "../comet-serial" }
+gpui = { package = "gpui-ce", version = "=0.3.0" }
+gpui_platform = { package = "gpui_ce_platform", version = "=0.3.0" }
+gpui_ce_elements = "=0.3.0"
+serde_json = "1"
+rfd = "0.15"
+windows = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_System_Threading",
+] }

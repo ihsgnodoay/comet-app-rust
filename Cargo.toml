@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["crates/comet-core", "crates/comet-serial", "crates/comet-studio"]

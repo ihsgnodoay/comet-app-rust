@@ -1,0 +1,11 @@
+[package]
+name = "comet-core"
+version = "0.1.0"
+edition = "2021"
+description = "Comet 串口工作台的帧解析、文本解码、会话与设置"
+publish = false
+
+[dependencies]
+encoding_rs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

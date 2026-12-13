@@ -4,6 +4,7 @@ node_modules/
 # Generated output
 out/
 release/
+target/
 dist/
 coverage/
 *.tsbuildinfo
