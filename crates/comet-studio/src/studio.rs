@@ -10,7 +10,7 @@ use comet_core::{
 use comet_serial::{serial_ports, Modem, Reply, SerialHost};
 use gpui::{
     deferred, div, prelude::*, px, rgb, rgba, ClipboardItem,
-    Context, Entity, MouseButton, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
+    Context, Entity, MouseButton, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
     WindowControlArea, uniform_list,
 };
 use gpui_ce_elements::editable_text::{text_input, EditableTextState, StringStorage, TextChanged};
@@ -18,7 +18,11 @@ use gpui_ce_elements::editable_text::{text_input, EditableTextState, StringStora
 use crate::theme::{self, Palette};
 
 const BAUDS: &[u32] = &[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
-const TITLE_CONTROL_H: f32 = 32.;
+const TITLE_CONTROL_SIZE: f32 = 32.;
+const PANEL_GAP: f32 = 6.;
+const SIDE_PANEL_WIDTH: f32 = 256.;
+// 优先压缩状态点和关闭按钮两侧的留白，再截断会话名。
+const TAB_ICON_SHRINK: f32 = 100.;
 const TAB_COLORS: &[u32] = &[
     0x3B8CFF, 0x21B568, 0xF25E61, 0xFFD166, 0xAC9CFF, 0x6FD3E8, 0xFF7AAB, 0xF0A24B,
     0x5ADB9B, 0xC08BFF, 0xFF8A5B, 0x7DFFC3, 0xF07178, 0x84CBFF, 0xE6C36A, 0xB9A6FF,
@@ -56,6 +60,25 @@ struct PaneUi {
     filters: Filters,
 }
 
+struct TabTooltip {
+    name: SharedString,
+    theme: &'static Palette,
+}
+
+impl Render for TabTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .max_w(px(420.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(rgb(self.theme.bg3))
+            .text_color(rgb(self.theme.t1))
+            .text_size(px(12.))
+            .child(self.name.clone())
+    }
+}
+
 pub struct Studio {
     store: SettingsStore,
     settings: Settings,
@@ -63,6 +86,7 @@ pub struct Studio {
     ports: PortTable,
     links: HashMap<String, Link>,
     order: Vec<String>,
+    tab_scroll: ScrollHandle,
     tab_colors: HashMap<String, u32>,
     tab_color_nonce: u32,
     layout: Layout,
@@ -142,6 +166,7 @@ impl Studio {
             ports: PortTable::default(),
             links: HashMap::new(),
             order: Vec::new(),
+            tab_scroll: ScrollHandle::new(),
             tab_colors: HashMap::new(),
             tab_color_nonce: tab_color_nonce(),
             layout: Layout::pane(1, None),
@@ -278,6 +303,7 @@ impl Studio {
         } else {
             let id = self.sessions.create(name.clone());
             self.order.push(id.clone());
+            self.tab_scroll.scroll_to_item(self.order.len() - 1);
             self.assign_tab_color(&id);
             self.layout = self.layout.set_session(self.focused, Some(id.clone()));
             self.draft = false;
@@ -526,44 +552,36 @@ impl Render for Studio {
                 div()
                     .flex()
                     .flex_1()
-                    .gap(px(1.))
-                    .p(px(1.))
+                    .gap(px(PANEL_GAP))
+                    .p(px(PANEL_GAP))
                     .min_h(px(0.))
-                    .child(self.sidebar(theme, cx))
+                    .when(!self.nav_hidden, |row| row.child(self.sidebar(theme, cx)))
                     .child(self.main_column(theme, multi, window, cx))
-                    .child(self.inspector(theme, cx)),
+                    .when(!self.insp_hidden, |row| row.child(self.inspector(theme, cx))),
             )
             .children(self.menu.as_ref().map(|(x, y, session)| self.context_menu(theme, *x, *y, session.clone(), cx)))
-            .child(self.toast_bar(theme))
     }
 }
 
 impl Studio {
-    fn titlebar(&self, theme: &Palette, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn titlebar(&self, theme: &'static Palette, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let mut bar = div()
             .h(px(42.))
+            .flex_none()
             .flex()
             .items_center()
             .gap(px(8.))
-            .pl(px(12.))
-            .pr(px(8.))
+            .pl(px(PANEL_GAP + 8.))
+            .pr(px(PANEL_GAP))
             .bg(rgb(theme.bg1))
             .id("titlebar");
         let linked = studio_connected(self);
         let wave = if linked { theme.ok } else { theme.err };
         bar = bar.child(
-            div()
-                .id("nav-toggle")
-                .size(px(TITLE_CONTROL_H))
-                .rounded(px(8.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
+            title_button("nav-toggle")
                 .bg(rgba((wave << 8) | 0x33))
                 .hover(|style| style.bg(rgba((wave << 8) | 0x55)))
                 .child(pulse_icon(rgb(wave)))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|studio, _, _, cx| {
                     studio.nav_hidden = !studio.nav_hidden;
                     studio.settings.nav_hidden = studio.nav_hidden;
@@ -571,83 +589,21 @@ impl Studio {
                     cx.notify();
                 })),
         );
-        let mut drag = div()
+        let drag = div()
             .id("title-drag")
             .flex()
             .flex_1()
+            .min_w(px(0.))
             .items_center()
             .gap(px(8.))
             .h_full()
-            .window_control_area(WindowControlArea::Drag);
-        for id in &self.order {
-            let name = self.sessions.name(id).unwrap_or("会话").to_string();
-            let session = id.clone();
-            let session_menu = id.clone();
-            let session_close = id.clone();
-            let connected = self.links.contains_key(id);
-            let fill = self.tab_colors.get(id).copied().unwrap_or(0x3B8CFF);
-            drag = drag.child(
-                div()
-                    .id(SharedString::from(format!("tab-{id}")))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(6.))
-                    .h(px(TITLE_CONTROL_H))
-                    .min_h(px(TITLE_CONTROL_H))
-                    .max_h(px(TITLE_CONTROL_H))
-                    .px(px(8.))
-                    .rounded(px(7.))
-                    .bg(rgba((fill << 8) | 0x33))
-                    .cursor_pointer()
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(if connected { theme.ok } else { theme.t3 })))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .line_height(px(12.))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("tab-x-{id}")))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(12.))
-                            .line_height(px(12.))
-                            .child("×")
-                            .on_mouse_down(MouseButton::Left, cx.listener(move |studio, _, _, cx| {
-                                studio.close_session(&session_close);
-                                cx.stop_propagation();
-                                cx.notify();
-                            })),
-                    )
-                    .on_mouse_down(MouseButton::Left, cx.listener(move |studio, _, _, cx| {
-                        if let Some(pane) = studio.layout.pane_of_session(&session) {
-                            studio.focused = pane;
-                            studio.draft = false;
-                        }
-                        cx.notify();
-                    }))
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |studio, event: &gpui::MouseDownEvent, _, cx| {
-                        studio.menu = Some((event.position.x, event.position.y, session_menu.clone()));
-                        cx.stop_propagation();
-                        cx.notify();
-                    })),
-            );
-        }
-        drag = drag.child(
+            .window_control_area(WindowControlArea::Drag)
+            .when(!self.order.is_empty(), |drag| drag.child(self.session_tabs(theme, cx)));
+        let drag = drag.child(
             div()
                 .id("tab-add")
-                .w(px(TITLE_CONTROL_H))
-                .h(px(TITLE_CONTROL_H))
-                .min_w(px(TITLE_CONTROL_H))
-                .max_w(px(TITLE_CONTROL_H))
-                .min_h(px(TITLE_CONTROL_H))
-                .max_h(px(TITLE_CONTROL_H))
+                .size(px(TITLE_CONTROL_SIZE))
+                .flex_none()
                 .rounded(px(7.))
                 .flex()
                 .items_center()
@@ -676,49 +632,118 @@ impl Studio {
             studio.save();
             cx.notify();
         })));
-        bar = bar.child(self.win_button("win-min", theme, WinGlyph::Min, WindowControlArea::Min, cx.listener(|_, _, window, _| window.minimize_window())));
-        bar = bar.child(self.win_button("win-max", theme, WinGlyph::Max, WindowControlArea::Max, cx.listener(|_, _, window, _| window.zoom_window())));
-        bar = bar.child(self.win_button("win-close", theme, WinGlyph::Close, WindowControlArea::Close, cx.listener(|_, _, window, _| window.remove_window())));
-        let _ = window;
+        let maximize = if window.is_maximized() { "\u{e923}" } else { "\u{e922}" };
+        bar = bar.child(self.win_button("win-min", theme, "\u{e921}", WindowControlArea::Min, cx.listener(|_, _, window, _| window.minimize_window())));
+        bar = bar.child(self.win_button("win-max", theme, maximize, WindowControlArea::Max, cx.listener(|_, _, window, _| window.zoom_window())));
+        bar = bar.child(self.win_button("win-close", theme, "\u{e8bb}", WindowControlArea::Close, cx.listener(|_, _, window, _| window.remove_window())));
         bar
     }
 
-    fn win_button(&self, id: &'static str, theme: &Palette, glyph: WinGlyph, area: WindowControlArea, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+    fn session_tabs(&self, theme: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
-            .id(id)
-            .window_control_area(area)
-            .w(px(40.))
-            .h(px(TITLE_CONTROL_H))
-            .min_h(px(TITLE_CONTROL_H))
-            .max_h(px(TITLE_CONTROL_H))
+            .id("session-tabs")
             .flex()
+            .flex_initial()
+            .min_w(px(0.))
+            .gap(px(4.))
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
+            .children(self.order.iter().map(|id| self.session_tab(id, theme, cx)))
+    }
+
+    fn session_tab(&self, id: &str, theme: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let name = SharedString::from(self.sessions.name(id).unwrap_or("会话").to_string());
+        let port_name = name.strip_prefix("COM").is_some_and(|n| n.parse::<u32>().is_ok());
+        let tooltip_name = name.clone();
+        let session = id.to_owned();
+        let session_menu = id.to_owned();
+        let session_close = id.to_owned();
+        let connected = self.links.contains_key(id);
+        let fill = self.tab_colors.get(id).copied().unwrap_or(0x3B8CFF);
+        div()
+            .id(SharedString::from(format!("tab-{id}")))
+            .flex()
+            .min_w(px(54.))
+            .max_w(px(200.))
             .items_center()
-            .justify_center()
+            .h(px(TITLE_CONTROL_SIZE))
+            .rounded(px(7.))
+            .bg(rgba((fill << 8) | 0x33))
             .cursor_pointer()
-            .text_color(rgb(theme.t2))
-            .hover(|style| style.bg(rgba(theme.line2)).text_color(rgb(theme.t1)))
-            .child(win_glyph(glyph, theme.t2))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .tooltip(move |_, cx| cx.new(|_| TabTooltip { name: tooltip_name.clone(), theme }).into())
+            .child(
+                div()
+                    .w(px(20.))
+                    .min_w(px(12.))
+                    .flex_shrink(TAB_ICON_SHRINK)
+                    .flex()
+                    .justify_center()
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(if connected { theme.ok } else { theme.t3 }))),
+            )
+            .child(
+                div()
+                    .min_w(px(0.))
+                    .truncate()
+                    .when(port_name, |label| label.text_ellipsis_start())
+                    .text_size(px(12.))
+                    .line_height(px(12.))
+                    .child(name),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("tab-x-{id}")))
+                    .w(px(22.))
+                    .min_w(px(14.))
+                    .flex_shrink(TAB_ICON_SHRINK)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .line_height(px(12.))
+                    .child("×")
+                    .on_mouse_down(MouseButton::Left, cx.listener(move |studio, _, _, cx| {
+                        studio.close_session(&session_close);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .on_mouse_down(MouseButton::Left, cx.listener(move |studio, _, _, cx| {
+                if let Some(pane) = studio.layout.pane_of_session(&session) {
+                    studio.focused = pane;
+                    studio.draft = false;
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Right, cx.listener(move |studio, event: &gpui::MouseDownEvent, _, cx| {
+                studio.menu = Some((event.position.x, event.position.y, session_menu.clone()));
+                cx.stop_propagation();
+                cx.notify();
+            }))
+    }
+
+    fn win_button(&self, id: &'static str, theme: &Palette, glyph: &'static str, area: WindowControlArea, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+        title_button(id)
+            .window_control_area(area)
+            .bg(rgb(theme.bg3))
+            .text_color(rgb(theme.t1))
+            .hover(|style| {
+                if area == WindowControlArea::Close {
+                    style.bg(rgb(0xc42b1c)).text_color(rgb(0xffffff))
+                } else {
+                    style.bg(rgba(theme.line2))
+                }
+            })
+            .child(system_icon(glyph, 11.))
             .on_click(handler)
     }
 
     fn tool_button(&self, id: &'static str, theme: &Palette, icon: ToolIcon, on: bool, glow_when_closed: bool, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
         let closed = glow_when_closed && !on;
         let color = if on { theme.t1 } else { theme.t2 };
-        let mut button = div()
-            .id(id)
-            .size(px(TITLE_CONTROL_H))
-            .min_h(px(TITLE_CONTROL_H))
-            .max_h(px(TITLE_CONTROL_H))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
+        let mut button = title_button(id)
             .bg(rgb(if on { theme.bg3 } else { theme.bg1 }))
             .hover(|style| style.bg(rgb(theme.bg3)))
             .child(tool_icon(icon, color))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(handler);
         if closed {
             button = button.border_1().border_color(rgb(0x4C8DFF));
@@ -727,30 +752,20 @@ impl Studio {
     }
 
     fn sidebar(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
-        if self.nav_hidden {
-            return div();
-        }
         let query = self.search.read(cx).as_str().to_lowercase();
         let count = self.settings.devices.len();
         let linked = studio_connected(self);
         let wave = if linked { theme.ok } else { theme.err };
-        let mut side = div()
-            .w(px(332.))
-            .h_full()
-            .flex()
-            .bg(rgb(theme.bg1))
-            .border_1()
-            .border_color(rgba(theme.line))
-            .rounded(px(10.));
+        let mut side = side_panel(theme);
         side = side.child(
             div()
-                .w(px(52.))
-                .h_full()
+                .w(px(46.))
+                .flex_none()
                 .flex()
                 .flex_col()
                 .items_center()
                 .gap(px(8.))
-                .py(px(10.))
+                .py(px(8.))
                 .border_r_1()
                 .border_color(rgba(theme.line))
                 .child(
@@ -774,17 +789,17 @@ impl Studio {
                         .child(plug_icon(rgb(theme.ok))),
                 ),
         );
-        let mut body = div().flex_1().h_full().flex().flex_col().min_w(px(0.));
+        let mut body = div().flex_1().flex().flex_col().min_w(px(0.));
         body = body.child(
-            div().px(px(12.)).pt(px(12.)).flex().items_center().gap(px(8.))
+            div().px(px(12.)).pt(px(8.)).flex().items_center().gap(px(8.))
                 .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("设备"))
                 .child(div().px(px(6.)).rounded(px(8.)).bg(rgb(theme.bg3)).text_size(px(11.)).line_height(px(16.)).text_color(rgb(theme.t2)).child(count.to_string()))
                 .child(div().flex_1())
                 .child(
                     div()
                         .id("side-add")
-                        .size(px(28.))
-                        .rounded(px(7.))
+                        .size(px(TITLE_CONTROL_SIZE))
+                        .rounded(px(8.))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -809,6 +824,8 @@ impl Studio {
                         text_input("search")
                             .state(self.search.downgrade())
                             .placeholder("筛选设备或端口")
+                            .placeholder_color(rgb(theme.t3))
+                            .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
                             .w_full()
                             .h(px(34.))
                             .pl(px(30.))
@@ -820,7 +837,7 @@ impl Studio {
                             .font_family("Microsoft YaHei")
                             .text_size(px(13.))
                             .line_height(px(16.))
-                            .py(px(9.))
+                            .py(px(7.))
                             .whitespace(gpui::WhiteSpace::Nowrap)
                             .overflow_hidden(),
                     )
@@ -832,7 +849,7 @@ impl Studio {
                             .h(px(34.))
                             .flex()
                             .items_center()
-                            .child(search_icon(rgb(theme.t3))),
+                            .child(system_icon("\u{e721}", 12.).text_color(rgb(theme.t3))),
                     ),
             ),
         );
@@ -841,7 +858,17 @@ impl Studio {
                 .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("已保存会话"))
                 .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child(format!("{count} 个会话"))),
         );
-        let mut list = div().flex_1().flex().flex_col().px(px(8.)).pt(px(6.)).gap(px(4.));
+        let mut list = div()
+            .id("saved-sessions")
+            .flex_1()
+            .min_h(px(0.))
+            .mb(px(8.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .px(px(8.))
+            .py(px(6.))
+            .gap(px(4.));
         let mut shown = 0;
         for device in self.settings.devices.clone() {
             if !query.is_empty() && !device.name.to_lowercase().contains(&query) && !device.port.to_lowercase().contains(&query) {
@@ -854,8 +881,9 @@ impl Studio {
             list = list.child(
                 div()
                     .id(SharedString::from(device.id.clone()))
+                    .flex_none()
                     .px(px(8.))
-                    .py(px(8.))
+                    .py(px(6.))
                     .rounded(px(8.))
                     .flex()
                     .items_center()
@@ -864,9 +892,9 @@ impl Studio {
                     .hover(|style| style.bg(rgb(theme.bg2)))
                     .child(div().size(px(6.)).rounded_full().bg(rgb(theme.ok)))
                     .child(
-                        div().flex_1().flex().flex_col()
-                            .child(device.name.clone())
-                            .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child(format!("{port} · {baud} 8N1"))),
+                        div().flex_1().min_w(px(0.)).flex().flex_col()
+                            .child(div().truncate().child(device.name.clone()))
+                            .child(div().truncate().text_size(px(11.)).line_height(px(17.)).text_color(rgb(theme.t3)).child(format!("{port} · {baud} 8N1"))),
                     )
                     .on_click(cx.listener(move |studio, _, _, cx| {
                         studio.form.path = port.clone();
@@ -931,8 +959,8 @@ impl Studio {
                     .gap(px(6.))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(theme.bg2)))
-                    .child(zap_icon(rgb(theme.t3)))
-                    .child(div().text_size(px(12.)).child(command.cmd.clone()))
+                    .child(system_icon("\u{e945}", 12.).text_color(rgb(theme.t3)))
+                    .child(div().min_w(px(0.)).truncate().text_size(px(12.)).child(command.cmd.clone()))
                     .on_click(cx.listener(move |studio, _, _, cx| {
                         studio.fill_send(&cmd, cx);
                         cx.notify();
@@ -940,7 +968,6 @@ impl Studio {
             );
         }
         body = body.child(commands);
-        body = body.child(div().flex_1());
         body = body.child(
             div().h(px(1.)).bg(rgba(theme.line)),
         );
@@ -960,7 +987,7 @@ impl Studio {
                         .text_size(px(12.))
                         .text_color(rgb(theme.t2))
                         .hover(|style| style.bg(rgb(theme.bg3)).text_color(rgb(theme.t1)))
-                        .child(refresh_icon(rgb(theme.t2)))
+                        .child(system_icon("\u{e72c}", 12.))
                         .child("刷新端口")
                         .on_click(cx.listener(|studio, _, _, cx| {
                             studio.port_names = serial_ports();
@@ -1042,13 +1069,18 @@ impl Studio {
     }
 
     fn main_column(&mut self, theme: &Palette, multi: bool, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let mut column = div().flex_1().flex().flex_col().min_w(px(0.)).gap(px(4.));
+        let mut column = div().flex_1().flex().flex_col().min_w(px(0.)).gap(px(PANEL_GAP));
+        if !self.draft && !multi {
+            column = column.child(self.toolbar(theme, false, cx));
+        }
+        if !self.toast.is_empty() {
+            column = column.child(self.toast_bar(theme, cx));
+        }
         if self.draft {
             column = column.child(self.empty_state(theme, cx));
         } else if multi {
             column = column.child(self.render_node(&self.layout.clone(), theme, window, cx).flex_1());
         } else {
-            column = column.child(self.toolbar(theme, false, cx));
             column = column.child(self.log_or_hex(theme, self.focused, cx).flex_1());
             if !self.send_hidden {
                 column = column.child(self.sendbar(theme, self.focused, cx));
@@ -1057,15 +1089,21 @@ impl Studio {
         column
     }
 
-    fn empty_state(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+    fn empty_state(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         div()
+            .id("session-setup")
             .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
             .flex()
+            .flex_col()
             .items_center()
-            .justify_center()
             .child(
                 div()
-                    .w(px(420.))
+                    .my_auto()
+                    .w_full()
+                    .max_w(px(420.))
+                    .flex_none()
                     .p(px(20.))
                     .rounded(px(12.))
                     .bg(rgb(theme.bg1))
@@ -1096,7 +1134,28 @@ impl Studio {
                                 cx.notify();
                             })),
                     )
-                    .child(self.labeled(theme, "名称", text_input("device-name").state(self.device_name.downgrade()).placeholder("给这个设备起个名字，留空则用端口名").w_full().h(px(36.)).px(px(10.)).py(px(9.)).rounded(px(6.)).bg(rgb(theme.bg0)).border_1().border_color(rgba(theme.line)).font_family("Microsoft YaHei").text_size(px(13.)).line_height(px(16.)).whitespace(gpui::WhiteSpace::Nowrap).overflow_hidden()))
+                    .child(self.labeled(
+                        theme,
+                        "名称",
+                        text_input("device-name")
+                            .state(self.device_name.downgrade())
+                            .placeholder("给这个设备起个名字，留空则用端口名")
+                            .placeholder_color(rgb(theme.t3))
+                            .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                            .w_full()
+                            .h(px(36.))
+                            .px(px(10.))
+                            .py(px(9.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme.bg0))
+                            .border_1()
+                            .border_color(rgba(theme.line))
+                            .font_family("Microsoft YaHei")
+                            .text_size(px(13.))
+                            .line_height(px(16.))
+                            .whitespace(gpui::WhiteSpace::Nowrap)
+                            .overflow_hidden(),
+                    ))
                     .child(self.choice(theme, "端口", &self.form.path, Picker::Port, cx))
                     .child(self.choice(theme, "波特率", &self.form.baud_rate.to_string(), Picker::Baud, cx))
                     .child(
@@ -1117,7 +1176,7 @@ impl Studio {
                             .h(px(40.))
                             .rounded(px(8.))
                             .bg(rgb(theme.acc))
-                            .text_color(rgb(0x06221c))
+                            .text_color(rgb(accent_text(theme)))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1338,7 +1397,7 @@ impl Studio {
             .h(px(26.))
             .rounded(px(6.))
             .bg(rgb(if on { theme.acc } else { theme.bg3 }))
-            .text_color(rgb(if on { 0xffffff } else { theme.t2 }))
+            .text_color(rgb(if on { accent_text(theme) } else { theme.t2 }))
             .flex()
             .items_center()
             .cursor_pointer()
@@ -1359,19 +1418,19 @@ impl Studio {
     fn toolbar(&mut self, theme: &Palette, in_card: bool, cx: &mut Context<Self>) -> gpui::Div {
         let pane = self.focused;
         let ui = self.panes.get(&pane).cloned_filters();
-        let mut bar = div().h(px(36.)).flex().items_center().gap(px(6.)).px(px(8.)).bg(rgb(theme.bg1)).rounded(px(8.));
+        let mut filters = div().flex().flex_wrap().items_center().gap(px(6.));
         if !in_card {
-            bar = bar.child(self.seg(SharedString::from(format!("text-{pane}")), theme, "文本", !ui.hex, cx.listener(move |studio, _, _, cx| {
+            filters = filters.child(self.seg(SharedString::from(format!("text-{pane}")), theme, "文本", !ui.hex, cx.listener(move |studio, _, _, cx| {
                 if let Some(pane) = studio.panes.get_mut(&pane) { pane.hex = false; }
                 cx.notify();
             })));
-            bar = bar.child(self.seg(SharedString::from(format!("hex-{pane}")), theme, "HEX", ui.hex, cx.listener(move |studio, _, _, cx| {
+            filters = filters.child(self.seg(SharedString::from(format!("hex-{pane}")), theme, "HEX", ui.hex, cx.listener(move |studio, _, _, cx| {
                 if let Some(pane) = studio.panes.get_mut(&pane) { pane.hex = true; }
                 cx.notify();
             })));
         }
         for (key, label, on) in [("rx", "RX", ui.filters.rx), ("tx", "TX", ui.filters.tx), ("sys", "SYS", ui.filters.sys)] {
-            bar = bar.child(self.seg(SharedString::from(format!("{key}-{pane}")), theme, label, on, cx.listener(move |studio, _, _, cx| {
+            filters = filters.child(self.seg(SharedString::from(format!("{key}-{pane}")), theme, label, on, cx.listener(move |studio, _, _, cx| {
                 if let Some(pane) = studio.panes.get_mut(&pane) {
                     match key {
                         "rx" => pane.filters.rx = !pane.filters.rx,
@@ -1382,23 +1441,23 @@ impl Studio {
                 cx.notify();
             })));
         }
-        bar = bar.child(self.seg(SharedString::from(format!("ts-{pane}")), theme, "时间戳", ui.show_ts, cx.listener(move |studio, _, _, cx| {
+        filters = filters.child(self.seg(SharedString::from(format!("ts-{pane}")), theme, "时间戳", ui.show_ts, cx.listener(move |studio, _, _, cx| {
             if let Some(pane) = studio.panes.get_mut(&pane) { pane.show_ts = !pane.show_ts; }
             cx.notify();
         })));
-        bar = bar.child(self.seg(SharedString::from(format!("scroll-{pane}")), theme, "自动滚动", ui.auto_scroll, cx.listener(move |studio, _, _, cx| {
+        filters = filters.child(self.seg(SharedString::from(format!("scroll-{pane}")), theme, "自动滚动", ui.auto_scroll, cx.listener(move |studio, _, _, cx| {
             if let Some(pane) = studio.panes.get_mut(&pane) { pane.auto_scroll = !pane.auto_scroll; }
             cx.notify();
         })));
-        bar = bar.child(div().flex_1());
-        bar = bar.child(self.icon_button(SharedString::from(format!("test-{pane}")), theme, "测试帧", cx.listener(|studio, _, _, cx| { studio.test_frame(cx); cx.notify(); })));
-        bar = bar.child(self.icon_button(SharedString::from(format!("copy-{pane}")), theme, "复制", cx.listener(|studio, _, _, cx| { studio.copy_log(cx); })));
-        bar = bar.child(self.icon_button(SharedString::from(format!("export-{pane}")), theme, "导出", cx.listener(|studio, _, _, cx| { studio.export_log(cx); })));
-        bar = bar.child(self.icon_button(SharedString::from(format!("clear-{pane}")), theme, "清空", cx.listener(|studio, _, _, cx| {
+        let mut actions = div().flex().flex_wrap().items_center().gap(px(4.));
+        actions = actions.child(self.icon_button(SharedString::from(format!("test-{pane}")), theme, "测试帧", cx.listener(|studio, _, _, cx| { studio.test_frame(cx); cx.notify(); })));
+        actions = actions.child(self.icon_button(SharedString::from(format!("copy-{pane}")), theme, "复制", cx.listener(|studio, _, _, cx| { studio.copy_log(cx); })));
+        actions = actions.child(self.icon_button(SharedString::from(format!("export-{pane}")), theme, "导出", cx.listener(|studio, _, _, cx| { studio.export_log(cx); })));
+        actions = actions.child(self.icon_button(SharedString::from(format!("clear-{pane}")), theme, "清空", cx.listener(|studio, _, _, cx| {
             if let Some(session) = studio.focused_session() { studio.sessions.clear(&session); }
             cx.notify();
         })));
-        bar = bar.child(self.icon_button(SharedString::from(format!("link-{pane}")), theme, if studio_connected(self) { "断开" } else { "设置" }, cx.listener(|studio, _, _, cx| {
+        actions = actions.child(self.icon_button(SharedString::from(format!("link-{pane}")), theme, if studio_connected(self) { "断开" } else { "设置" }, cx.listener(|studio, _, _, cx| {
             if studio.focused_session().is_some_and(|id| studio.links.contains_key(&id)) {
                 studio.disconnect_focused();
             } else {
@@ -1406,21 +1465,33 @@ impl Studio {
             }
             cx.notify();
         })));
-        bar
+        div()
+            .flex()
+            .flex_wrap()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap(px(6.))
+            .px(px(8.))
+            .py(px(10.))
+            .bg(rgb(theme.bg1))
+            .when(!in_card, |bar| bar.border_1().border_color(rgba(theme.line)).rounded(px(10.)))
+            .child(filters)
+            .child(actions)
     }
 
     fn seg(&self, id: impl Into<gpui::ElementId>, theme: &Palette, label: &'static str, on: bool, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .px(px(8.))
-            .h(px(24.))
+            .h(px(28.))
             .rounded(px(6.))
             .text_size(px(11.))
             .flex()
             .items_center()
             .cursor_pointer()
             .bg(rgb(if on { theme.acc } else { theme.bg3 }))
-            .text_color(rgb(if on { 0xffffff } else { theme.t2 }))
+            .text_color(rgb(if on { accent_text(theme) } else { theme.t2 }))
             .child(label)
             .on_click(handler)
     }
@@ -1429,7 +1500,7 @@ impl Studio {
         div()
             .id(id)
             .px(px(8.))
-            .h(px(24.))
+            .h(px(28.))
             .rounded(px(6.))
             .text_size(px(11.))
             .text_color(rgb(theme.t2))
@@ -1548,6 +1619,8 @@ impl Studio {
                 text_input(("send", pane as usize))
                     .state(send.downgrade())
                     .placeholder("输入要发送的内容，支持中文")
+                    .placeholder_color(rgb(theme.t3))
+                    .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
                     .w_full()
                     .h(px(56.))
                     .px(px(10.))
@@ -1566,6 +1639,7 @@ impl Studio {
         bar = bar.child(
             div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(6.))
                 .child(self.seg(SharedString::from(format!("opt-hex-{pane}")), theme, "HEX", opts.hex, cx.listener(|studio, _, _, cx| { studio.settings.send_opts.hex = !studio.settings.send_opts.hex; studio.save(); cx.notify(); })))
@@ -1580,7 +1654,7 @@ impl Studio {
                         .h(px(28.))
                         .rounded(px(6.))
                         .bg(rgb(theme.acc))
-                        .text_color(rgb(0xffffff))
+                        .text_color(rgb(accent_text(theme)))
                         .flex()
                         .items_center()
                         .cursor_pointer()
@@ -1599,7 +1673,7 @@ impl Studio {
         match node {
             Layout::Pane { id, session_id } => self.pane_card(*id, session_id.clone(), theme, cx),
             Layout::Split { axis, children } => {
-                let mut group = div().id("split-group").flex().flex_1().gap(px(6.));
+                let mut group = div().id("split-group").flex().flex_1().gap(px(PANEL_GAP));
                 if *axis == Axis::Vertical {
                     group = group.flex_col();
                 }
@@ -1659,27 +1733,30 @@ impl Studio {
     }
 
     fn inspector(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        if self.insp_hidden {
-            return div().id("insp-off");
-        }
-        let session = self.focused_session();
-        let stats = session.as_deref().map(|id| self.sessions.stats(id));
-        let mut panel = div()
-            .w(px(300.))
-            .h_full()
-            .bg(rgb(theme.bg1))
-            .border_1()
-            .border_color(rgba(theme.line))
-            .rounded(px(10.))
+        let content = div()
+            .id(if self.themes_open { "inspector-themes" } else { "inspector-overview" })
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .id("inspector").overflow_y_scroll();
-        panel = panel.child(self.inspector_tabs(theme, cx));
-        if self.themes_open {
-            panel = panel.child(div().px(px(12.)).pb(px(8.)).child(self.font_block(theme, cx)));
-            panel = panel.child(div().px(px(12.)).child(self.theme_cards(theme, cx)));
-            return panel;
-        }
+            .px(px(12.))
+            .pb(px(12.));
+        let content = if self.themes_open {
+            content.gap(px(8.)).child(self.font_block(theme, cx)).child(self.theme_cards(theme, cx))
+        } else {
+            content.child(self.inspector_overview(theme))
+        };
+        side_panel(theme)
+            .id("inspector")
+            .flex_col()
+            .child(self.inspector_tabs(theme, cx))
+            .child(content)
+    }
+
+    fn inspector_overview(&self, theme: &Palette) -> gpui::Div {
+        let session = self.focused_session();
+        let stats = session.as_deref().map(|id| self.sessions.stats(id));
         let rx = stats.as_ref().map(|stats| stats.rx_bytes).unwrap_or(0);
         let tx = stats.as_ref().map(|stats| stats.tx_bytes).unwrap_or(0);
         let rate = stats.as_ref().map(|stats| stats.rx_rate + stats.tx_rate).unwrap_or(0);
@@ -1689,63 +1766,60 @@ impl Studio {
         let tx_series = stats.as_ref().map(|stats| stats.tx_series.clone()).unwrap_or_default();
         let device = session.as_deref().and_then(|id| self.sessions.name(id)).unwrap_or("—").to_string();
         let port = session.as_ref().and_then(|id| self.links.get(id).map(|link| link.path.clone())).unwrap_or_else(|| "—".into());
-        panel = panel.child(
-            div()
-                .px(px(12.))
-                .pb(px(12.))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(stat_card(theme, "接收字节", &format_bytes(rx)))
-                        .child(stat_card(theme, "发送字节", &format_bytes(tx))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(stat_card(theme, "实时速率", &format_rate(rate)))
-                        .child(stat_card(theme, "运行时长", &format_uptime(uptime))),
-                )
-                .child(section_label("吞吐量"))
-                .child(throughput_chart(theme, &rx_series, &tx_series))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .text_size(px(11.))
-                        .text_color(rgb(theme.t3))
-                        .child(legend_dot(theme.rx, "RX"))
-                        .child(legend_dot(theme.tx, "TX"))
-                        .child(div().flex_1())
-                        .child("最近 60s"),
-                )
-                .child(section_label("端口信息"))
-                .child(info_row(theme, "设备", &device))
-                .child(info_row(theme, "端口", &port))
-                .child(info_row(theme, "VID / PID", "— / —"))
-                .child(info_row(theme, "驱动", "—"))
-                .child(info_row(theme, "缓冲区", "—"))
-                .child(info_row(theme, "帧错误", &errors.to_string()))
-                .child(section_label("控制信号"))
-                .child(signal_dot(theme, "DTR", self.modem.dtr))
-                .child(signal_dot(theme, "RTS", self.modem.rts))
-                .child(signal_dot(theme, "DSR", self.modem.dsr))
-                .child(signal_dot(theme, "CTS", self.modem.cts))
-                .child(section_label("最近一帧"))
-                .child(self.latest_frame(theme)),
-        );
-        panel
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(stat_card(theme, "接收字节", &format_bytes(rx)))
+                    .child(stat_card(theme, "发送字节", &format_bytes(tx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(stat_card(theme, "实时速率", &format_rate(rate)))
+                    .child(stat_card(theme, "运行时长", &format_uptime(uptime))),
+            )
+            .child(section_label("吞吐量"))
+            .child(throughput_chart(theme, &rx_series, &tx_series))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .text_size(px(11.))
+                    .text_color(rgb(theme.t3))
+                    .child(legend_dot(theme.rx, "RX"))
+                    .child(legend_dot(theme.tx, "TX"))
+                    .child(div().flex_1())
+                    .child("最近 60s"),
+            )
+            .child(section_label("端口信息"))
+            .child(info_row(theme, "设备", &device))
+            .child(info_row(theme, "端口", &port))
+            .child(info_row(theme, "VID / PID", "— / —"))
+            .child(info_row(theme, "驱动", "—"))
+            .child(info_row(theme, "缓冲区", "—"))
+            .child(info_row(theme, "帧错误", &errors.to_string()))
+            .child(section_label("控制信号"))
+            .child(signal_dot(theme, "DTR", self.modem.dtr))
+            .child(signal_dot(theme, "RTS", self.modem.rts))
+            .child(signal_dot(theme, "DSR", self.modem.dsr))
+            .child(signal_dot(theme, "CTS", self.modem.cts))
+            .child(section_label("最近一帧"))
+            .child(self.latest_frame(theme))
     }
 
     fn inspector_tabs(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         div()
+            .flex_none()
             .mx(px(12.))
-            .mt(px(12.))
+            .mt(px(8.))
             .mb(px(10.))
             .p(px(3.))
             .rounded(px(8.))
@@ -1766,7 +1840,7 @@ impl Studio {
         div()
             .id(id)
             .flex_1()
-            .h(px(28.))
+            .h(px(26.))
             .rounded(px(6.))
             .flex()
             .items_center()
@@ -1956,21 +2030,41 @@ impl Studio {
         menu
     }
 
-    fn toast_bar(&self, theme: &Palette) -> gpui::Div {
-        if self.toast.is_empty() {
-            return div();
-        }
+    fn toast_bar(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         div()
-            .absolute()
-            .top(px(52.))
-            .right(px(280.))
-            .px(px(12.))
-            .py(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .ml_auto()
+            .max_w_full()
+            .pl(px(10.))
+            .pr(px(4.))
+            .py(px(4.))
             .rounded(px(8.))
-            .bg(rgb(theme.bg3))
+            .bg(rgb(theme.bg1))
             .border_1()
-            .border_color(rgba(theme.line2))
-            .child(self.toast.clone())
+            .border_color(rgba(theme.line))
+            .text_size(px(12.))
+            .text_color(rgb(theme.t2))
+            .child(system_icon("\u{e946}", 12.).text_color(rgb(theme.acc)))
+            .child(div().min_w(px(0.)).child(self.toast.clone()))
+            .child(
+                div()
+                    .id("dismiss-toast")
+                    .size(px(22.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme.bg3)))
+                    .child(system_icon("\u{e8bb}", 9.))
+                    .on_click(cx.listener(|studio, _, _, cx| {
+                        studio.toast.clear();
+                        cx.notify();
+                    })),
+            )
     }
 
     fn copy_log(&mut self, cx: &mut Context<Self>) {
@@ -2059,10 +2153,11 @@ fn info_row(theme: &Palette, label: &'static str, value: &str) -> gpui::Div {
         .flex()
         .items_center()
         .justify_between()
+        .gap(px(8.))
         .text_size(px(12.))
         .line_height(px(18.))
-        .child(div().text_color(rgb(theme.t3)).child(label))
-        .child(value.to_string())
+        .child(div().flex_none().text_color(rgb(theme.t3)).child(label))
+        .child(div().min_w(px(0.)).truncate().child(value.to_string()))
 }
 
 fn signal_dot(theme: &Palette, label: &'static str, on: bool) -> gpui::Div {
@@ -2133,10 +2228,44 @@ enum ToolIcon {
     PanelBottom,
 }
 
-enum WinGlyph {
-    Min,
-    Max,
-    Close,
+fn accent_text(theme: &Palette) -> u32 {
+    let color = rgb(theme.acc).color.into_linear();
+    let luminance = 0.2126 * color.red + 0.7152 * color.green + 0.0722 * color.blue;
+    // 选择与按钮底色对比度更高的文字颜色。
+    if (luminance + 0.05) / 0.05 > 1.05 / (luminance + 0.05) { 0x000000 } else { 0xffffff }
+}
+
+fn system_icon(glyph: &'static str, size: f32) -> gpui::Div {
+    div()
+        .flex_none()
+        .font_family("Segoe MDL2 Assets")
+        .text_size(px(size))
+        .line_height(px(size))
+        .child(glyph)
+}
+
+fn side_panel(theme: &Palette) -> gpui::Div {
+    div()
+        .w(px(SIDE_PANEL_WIDTH))
+        .flex_none()
+        .flex()
+        .bg(rgb(theme.bg1))
+        .border_1()
+        .border_color(rgba(theme.line))
+        .rounded(px(10.))
+}
+
+fn title_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .size(px(TITLE_CONTROL_SIZE))
+        .flex_none()
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 fn tool_icon(icon: ToolIcon, color: u32) -> gpui::Div {
@@ -2158,24 +2287,6 @@ fn panel_icon(mark: gpui::Rgba, left: bool, bottom: bool) -> gpui::Div {
     };
     icon = icon.child(bar);
     icon
-}
-
-fn win_glyph(glyph: WinGlyph, color: u32) -> gpui::Div {
-    let mark = rgb(color);
-    match glyph {
-        WinGlyph::Min => div().w(px(11.)).h(px(1.)).bg(mark),
-        WinGlyph::Max => div().size(px(11.)).rounded(px(2.)).border_1().border_color(mark),
-        WinGlyph::Close => div()
-            .size(px(14.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(14.))
-            .line_height(px(14.))
-            .font_family("Microsoft YaHei")
-            .text_color(mark)
-            .child("×"),
-    }
 }
 
 fn picker_key(picker: Picker) -> &'static str {
@@ -2215,14 +2326,6 @@ fn chevron_down(mark: gpui::Rgba) -> gpui::Div {
         .child(div().absolute().left(px(4.)).top(px(4.)).size(px(2.)).rounded_full().bg(mark))
 }
 
-fn search_icon(mark: gpui::Rgba) -> gpui::Div {
-    div()
-        .size(px(12.))
-        .relative()
-        .child(div().absolute().left(px(0.)).top(px(0.)).size(px(8.)).rounded_full().border_1().border_color(mark))
-        .child(div().absolute().left(px(7.)).top(px(6.)).w(px(5.)).h(px(1.)).bg(mark))
-}
-
 fn pulse_icon(mark: gpui::Rgba) -> gpui::Div {
     div()
         .w(px(14.))
@@ -2247,40 +2350,12 @@ fn plug_icon(mark: gpui::Rgba) -> gpui::Div {
         .child(div().absolute().left(px(6.)).top(px(9.)).w(px(2.)).h(px(4.)).rounded(px(1.)).bg(mark))
 }
 
-fn zap_icon(mark: gpui::Rgba) -> gpui::Div {
-    div()
-        .w(px(10.))
-        .h(px(14.))
-        .relative()
-        .child(div().absolute().left(px(6.)).top(px(0.)).w(px(2.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(5.)).top(px(1.)).w(px(3.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(4.)).top(px(2.)).w(px(3.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(3.)).top(px(3.)).w(px(3.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(2.)).top(px(4.)).w(px(3.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(1.)).top(px(5.)).w(px(2.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(4.)).top(px(5.)).w(px(6.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(0.)).top(px(6.)).w(px(5.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(7.)).top(px(6.)).w(px(2.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(3.)).top(px(8.)).w(px(2.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(5.)).top(px(8.)).w(px(2.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(3.)).top(px(10.)).w(px(4.)).h(px(2.)).bg(mark))
-        .child(div().absolute().left(px(3.)).top(px(12.)).w(px(2.)).h(px(2.)).bg(mark))
-}
-
 fn plus_icon(mark: gpui::Rgba) -> gpui::Div {
     div()
         .size(px(12.))
         .relative()
         .child(div().absolute().left(px(5.)).top(px(1.)).w(px(2.)).h(px(10.)).rounded_full().bg(mark))
         .child(div().absolute().left(px(1.)).top(px(5.)).w(px(10.)).h(px(2.)).rounded_full().bg(mark))
-}
-
-fn refresh_icon(mark: gpui::Rgba) -> gpui::Div {
-    div()
-        .size(px(12.))
-        .relative()
-        .child(div().absolute().left(px(1.)).top(px(1.)).size(px(10.)).rounded_full().border_1().border_color(mark))
-        .child(div().absolute().right(px(0.)).top(px(0.)).size(px(3.)).rounded_full().bg(mark))
 }
 
 fn tab_color_nonce() -> u32 {

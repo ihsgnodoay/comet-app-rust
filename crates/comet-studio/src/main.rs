@@ -53,7 +53,6 @@ fn primary_instance() -> bool {
                 unsafe { let _ = CloseHandle(handle); }
                 false
             } else {
-                std::mem::forget(handle);
                 true
             }
         }
