@@ -632,10 +632,10 @@ impl Studio {
             studio.save();
             cx.notify();
         })));
-        let maximize = if window.is_maximized() { "\u{e923}" } else { "\u{e922}" };
-        bar = bar.child(self.win_button("win-min", theme, "\u{e921}", WindowControlArea::Min, cx.listener(|_, _, window, _| window.minimize_window())));
+        let maximize = if window.is_maximized() { WindowGlyph::Restore } else { WindowGlyph::Maximize };
+        bar = bar.child(self.win_button("win-min", theme, WindowGlyph::Minimize, WindowControlArea::Min, cx.listener(|_, _, window, _| window.minimize_window())));
         bar = bar.child(self.win_button("win-max", theme, maximize, WindowControlArea::Max, cx.listener(|_, _, window, _| window.zoom_window())));
-        bar = bar.child(self.win_button("win-close", theme, "\u{e8bb}", WindowControlArea::Close, cx.listener(|_, _, window, _| window.remove_window())));
+        bar = bar.child(self.win_button("win-close", theme, WindowGlyph::Close, WindowControlArea::Close, cx.listener(|_, _, window, _| window.remove_window())));
         bar
     }
 
@@ -721,7 +721,7 @@ impl Studio {
             }))
     }
 
-    fn win_button(&self, id: &'static str, theme: &Palette, glyph: &'static str, area: WindowControlArea, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
+    fn win_button(&self, id: &'static str, theme: &Palette, glyph: WindowGlyph, area: WindowControlArea, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
         title_button(id)
             .window_control_area(area)
             .bg(rgb(theme.bg3))
@@ -733,7 +733,7 @@ impl Studio {
                     style.bg(rgba(theme.line2))
                 }
             })
-            .child(system_icon(glyph, 11.))
+            .child(window_glyph(glyph))
             .on_click(handler)
     }
 
@@ -1215,7 +1215,7 @@ impl Studio {
         let mut anchor = div().relative().w_full().child(
             div()
                 .h(px(32.))
-                .px(px(8.))
+                .px(px(10.))
                 .rounded(px(6.))
                 .bg(rgb(theme.bg2))
                 .border_1()
@@ -1225,7 +1225,7 @@ impl Studio {
                 .justify_between()
                 .cursor_pointer()
                 .child(value.to_string())
-                .child(chevron_down(rgb(theme.t3)))
+                .child(chevron_down(rgb(theme.t2)))
                 .id(label)
                 .on_click(cx.listener(move |studio, _, _, cx| {
                     studio.picker = if studio.picker == Some(picker) { None } else { Some(picker) };
@@ -1881,10 +1881,11 @@ impl Studio {
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
+                .pr(px(10.))
                 .text_size(px(12.))
                 .text_color(rgb(theme.t1))
                 .child("字体")
-                .child(if self.font_open { chevron_down(rgb(theme.t3)) } else { chevron_right(rgb(theme.t3)) })
+                .child(if self.font_open { chevron_down(rgb(theme.t2)) } else { chevron_right(rgb(theme.t2)) })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|studio, _, _, cx| {
                     studio.font_open = !studio.font_open;
@@ -1911,13 +1912,15 @@ impl Studio {
                 .px(px(10.))
                 .rounded(px(6.))
                 .bg(rgb(theme.bg0))
+                .border_1()
+                .border_color(rgba(theme.line))
                 .flex()
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
                 .text_size(px(13.))
                 .child(name)
-                .child(chevron_down(rgb(theme.t3)))
+                .child(chevron_down(rgb(theme.t2)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|studio, _, _, cx| {
                     studio.picker = if studio.picker == Some(Picker::Font) { None } else { Some(Picker::Font) };
@@ -1940,7 +1943,12 @@ impl Studio {
 
     fn font_size_row(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         div()
-            .h(px(32.))
+            .h(px(36.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .bg(rgb(theme.bg0))
+            .border_1()
+            .border_color(rgba(theme.line))
             .flex()
             .items_center()
             .justify_between()
@@ -1948,9 +1956,6 @@ impl Studio {
             .child(
                 div()
                     .h(px(28.))
-                    .px(px(2.))
-                    .rounded(px(6.))
-                    .bg(rgb(theme.bg0))
                     .flex()
                     .items_center()
                     .gap(px(2.))
@@ -1962,14 +1967,16 @@ impl Studio {
                     .child(
                         div()
                             .min_w(px(36.))
-                            .h(px(24.))
+                            .h(px(26.))
                             .px(px(8.))
-                            .rounded(px(4.))
+                            .rounded(px(5.))
                             .bg(rgb(theme.bg2))
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(12.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.t1))
                             .child(self.settings.font_size.to_string()),
                     )
                     .child(self.font_step("font-larger", theme, "+", cx.listener(|studio, _, _, cx| {
@@ -1984,8 +1991,8 @@ impl Studio {
         div()
             .id(id)
             .w(px(28.))
-            .h(px(24.))
-            .rounded(px(4.))
+            .h(px(28.))
+            .rounded(px(5.))
             .flex()
             .items_center()
             .justify_center()
@@ -2228,6 +2235,14 @@ enum ToolIcon {
     PanelBottom,
 }
 
+#[derive(Clone, Copy)]
+enum WindowGlyph {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
 fn accent_text(theme: &Palette) -> u32 {
     let color = rgb(theme.acc).color.into_linear();
     let luminance = 0.2126 * color.red + 0.7152 * color.green + 0.0722 * color.blue;
@@ -2302,28 +2317,82 @@ fn picker_key(picker: Picker) -> &'static str {
     }
 }
 
-fn chevron_right(mark: gpui::Rgba) -> gpui::Div {
-    div()
-        .w(px(6.))
-        .h(px(10.))
-        .relative()
-        .child(div().absolute().left(px(0.)).top(px(0.)).size(px(2.)).rounded_full().bg(mark))
-        .child(div().absolute().left(px(0.)).bottom(px(0.)).size(px(2.)).rounded_full().bg(mark))
-        .child(div().absolute().left(px(2.)).top(px(2.)).size(px(2.)).rounded_full().bg(mark))
-        .child(div().absolute().left(px(2.)).bottom(px(2.)).size(px(2.)).rounded_full().bg(mark))
-        .child(div().absolute().left(px(4.)).top(px(4.)).size(px(2.)).rounded_full().bg(mark))
+fn stroke_icon(
+    mark: Option<gpui::Rgba>,
+    size: f32,
+    width: f32,
+    draw: impl FnOnce(&mut gpui::PathBuilder, gpui::Pixels, gpui::Pixels) + 'static,
+) -> gpui::Canvas<()> {
+    gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let mut path = gpui::PathBuilder::stroke(px(width));
+            draw(&mut path, bounds.origin.x, bounds.origin.y);
+            if let Ok(path) = path.build() {
+                if let Some(mark) = mark {
+                    window.paint_path(path, mark);
+                } else {
+                    let mark = window.text_style().color;
+                    window.paint_path(path, mark);
+                }
+            }
+        },
+    )
+    .size(px(size))
 }
 
-fn chevron_down(mark: gpui::Rgba) -> gpui::Div {
-    div()
-        .w(px(10.))
-        .h(px(6.))
-        .relative()
-        .child(div().absolute().left(px(0.)).top(px(0.)).size(px(2.)).rounded_full().bg(mark))
-        .child(div().absolute().right(px(0.)).top(px(0.)).size(px(2.)).rounded_full().bg(mark))
-        .child(div().absolute().left(px(2.)).top(px(2.)).size(px(2.)).rounded_full().bg(mark))
-        .child(div().absolute().right(px(2.)).top(px(2.)).size(px(2.)).rounded_full().bg(mark))
-        .child(div().absolute().left(px(4.)).top(px(4.)).size(px(2.)).rounded_full().bg(mark))
+fn chevron_right(mark: gpui::Rgba) -> gpui::Canvas<()> {
+    stroke_icon(Some(mark), 12., 1.6, |path, x, y| {
+        let at = |dx, dy| gpui::point(x + px(dx), y + px(dy));
+        path.move_to(at(4., 2.25));
+        path.line_to(at(7.75, 6.));
+        path.line_to(at(4., 9.75));
+    })
+}
+
+fn chevron_down(mark: gpui::Rgba) -> gpui::Canvas<()> {
+    stroke_icon(Some(mark), 12., 1.6, |path, x, y| {
+        let at = |dx, dy| gpui::point(x + px(dx), y + px(dy));
+        path.move_to(at(2.25, 4.));
+        path.line_to(at(6., 7.75));
+        path.line_to(at(9.75, 4.));
+    })
+}
+
+fn window_glyph(glyph: WindowGlyph) -> gpui::Canvas<()> {
+    stroke_icon(None, 16., 1.5, move |path, x, y| {
+        let at = |dx, dy| gpui::point(x + px(dx), y + px(dy));
+        match glyph {
+            WindowGlyph::Minimize => {
+                path.move_to(at(3., 8.));
+                path.line_to(at(13., 8.));
+            }
+            WindowGlyph::Maximize => {
+                path.move_to(at(3.25, 3.25));
+                path.line_to(at(12.75, 3.25));
+                path.line_to(at(12.75, 12.75));
+                path.line_to(at(3.25, 12.75));
+                path.close();
+            }
+            WindowGlyph::Restore => {
+                path.move_to(at(5.5, 3.));
+                path.line_to(at(13., 3.));
+                path.line_to(at(13., 10.5));
+                path.line_to(at(11.25, 10.5));
+                path.move_to(at(3., 5.25));
+                path.line_to(at(10.75, 5.25));
+                path.line_to(at(10.75, 13.));
+                path.line_to(at(3., 13.));
+                path.close();
+            }
+            WindowGlyph::Close => {
+                path.move_to(at(3.25, 3.25));
+                path.line_to(at(12.75, 12.75));
+                path.move_to(at(12.75, 3.25));
+                path.line_to(at(3.25, 12.75));
+            }
+        }
+    })
 }
 
 fn pulse_icon(mark: gpui::Rgba) -> gpui::Div {
