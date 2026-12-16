@@ -57,10 +57,11 @@ impl OverlappedReader {
                 return Err(io::Error::from_raw_os_error(code as i32));
             }
             let wait = WaitForSingleObject(self.event, READ_WAIT_MS);
-            if wait != WAIT_OBJECT_0 {
-                if wait != WAIT_TIMEOUT {
-                    return Err(io::Error::other(format!("WaitForSingleObject {wait:?}")));
-                }
+            let timed_out = wait == WAIT_TIMEOUT;
+            if wait != WAIT_OBJECT_0 && !timed_out {
+                return Err(io::Error::other(format!("WaitForSingleObject {wait:?}")));
+            }
+            if timed_out {
                 let _ = CancelIoEx(handle, Some(&self.overlapped));
             }
             let mut done = 0u32;
@@ -69,7 +70,12 @@ impl OverlappedReader {
             }
             let code = GetLastError().0;
             if code == ERROR_OPERATION_ABORTED {
-                return Ok(0);
+                // 只有我们主动 CancelIoEx 的超时才当作“没数据”；
+                // 未超时却被系统取消，说明设备被拔出/句柄失效，要向上报断开。
+                if timed_out {
+                    return Ok(0);
+                }
+                return Err(io::Error::from_raw_os_error(code as i32));
             }
             Err(io::Error::from_raw_os_error(code as i32))
         }

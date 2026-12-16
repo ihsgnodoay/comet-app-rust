@@ -175,13 +175,19 @@ fn read_loop(handle: HANDLE, stop: Arc<AtomicBool>, out: Out) {
     let mut buffer = [0u8; 4096];
     while !stop.load(Ordering::SeqCst) {
         match overlapped.read(handle, &mut buffer) {
-            Ok(0) => continue,
+            Ok(0) => std::thread::sleep(Duration::from_millis(5)),
             Ok(count) => {
                 let _ = send(&out, &Reply::Data { data: buffer[..count].to_vec() });
             }
             Err(error) => {
                 if !stop.load(Ordering::SeqCst) {
-                    let _ = send(&out, &Reply::Closed { error: Some(error.to_string()) });
+                    // 995 = ERROR_OPERATION_ABORTED：设备拔出时系统会取消挂起的读操作。
+                    let message = if error.raw_os_error() == Some(995) {
+                        "设备已移除".to_string()
+                    } else {
+                        error.to_string()
+                    };
+                    let _ = send(&out, &Reply::Closed { error: Some(message) });
                 }
                 break;
             }

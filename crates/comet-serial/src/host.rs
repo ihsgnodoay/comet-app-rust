@@ -161,6 +161,8 @@ fn owner(
                             fail(&waiting.command, "串口进程已退出".into());
                         }
                         proc_slot = None;
+                        // 串口进程意外退出时通知上层，避免界面继续显示连接状态。
+                        let _ = events.send(Reply::Closed { error: Some("串口进程已退出".into()) });
                         break;
                     }
                 }
