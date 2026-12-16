@@ -1543,7 +1543,12 @@ impl Studio {
             .font_family(font)
             .text_size(px(size))
             .child(
-                uniform_list("log", count, move |range, _, _| {
+                uniform_list("log", count, move |range, window, _| {
+                    let widest_label = LogDir::Warn.label();
+                    let run = window.text_style().to_run(widest_label.len());
+                    let dir_width = window.text_system()
+                        .shape_line(widest_label.into(), px(size), &[run])
+                        .width.ceil();
                     range.map(|index| {
                         let line = &shown[index];
                         let color = match line.dir {
@@ -1559,8 +1564,8 @@ impl Studio {
                             .items_center()
                             .gap(px(8.))
                             .px(px(12.))
-                            .child(if show_ts { div().w(px(92.)).text_color(rgb(time_color)).child(line.ts.clone()) } else { div() })
-                            .child(div().w(px(36.)).text_color(rgb(color)).child(line.dir.label()))
+                            .when(show_ts, |row| row.child(div().flex_none().text_color(rgb(time_color)).child(line.ts.clone())))
+                            .child(div().flex_none().w(dir_width).text_color(rgb(color)).child(line.dir.label()))
                             .child(div().flex_1().text_color(rgb(log_color)).child(line.text.clone()))
                     }).collect()
                 })
