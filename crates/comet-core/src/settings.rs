@@ -88,10 +88,17 @@ pub struct Filters {
     pub sys: bool,
 }
 
+pub fn default_side_width() -> f32 {
+    268.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub theme: String,
+    /// 左侧卡片栏宽度（可拖动调整，带上下限）。
+    #[serde(default = "default_side_width")]
+    pub side_width: f32,
     pub font: String,
     pub font_size: u32,
     pub font_collapsed: bool,
@@ -125,6 +132,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "comet-dark".into(),
+            side_width: default_side_width(),
             font: "jetbrains".into(),
             font_size: 12,
             font_collapsed: false,

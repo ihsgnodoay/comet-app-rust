@@ -9,9 +9,9 @@ use comet_core::{
 };
 use comet_serial::{serial_ports, Modem, Reply, SerialHost};
 use gpui::{
-    deferred, div, prelude::*, px, rgb, rgba, ClipboardItem,
-    Context, Entity, MouseButton, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
-    WindowControlArea, uniform_list,
+    deferred, div, list, prelude::*, px, rgb, rgba, ClipboardItem,
+    Context, Entity, ListAlignment, ListState, MouseButton, ScrollHandle, SharedString, Window,
+    WindowControlArea,
 };
 use gpui_ce_elements::editable_text::{text_input, EditableTextState, StringStorage, TextChanged};
 
@@ -20,7 +20,16 @@ use crate::theme::{self, Palette};
 const BAUDS: &[u32] = &[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 const TITLE_CONTROL_SIZE: f32 = 32.;
 const PANEL_GAP: f32 = 6.;
-const SIDE_PANEL_WIDTH: f32 = 256.;
+// 左右边卡片栏到窗口左右边框的距离。
+const FRAME_PAD_X: f32 = 1.;
+// 左右卡片栏与串口打印框离标题栏的顶部距离。
+const FRAME_PAD_TOP: f32 = 3.;
+// 卡片栏到窗口底边框的距离。
+const FRAME_PAD_BOTTOM: f32 = 1.;
+const SIDE_PANEL_WIDTH: f32 = 268.;
+// 左侧卡片栏拖动调宽的上下限：最窄 268px（与默认宽度一致），最宽 420px。
+const SIDE_MIN_WIDTH: f32 = 268.;
+const SIDE_MAX_WIDTH: f32 = 420.;
 // 优先压缩状态点和关闭按钮两侧的留白，再截断会话名。
 const TAB_ICON_SHRINK: f32 = 100.;
 const TAB_COLORS: &[u32] = &[
@@ -30,9 +39,9 @@ const TAB_COLORS: &[u32] = &[
 const ENCODINGS: &[(ReceiveEncoding, &str)] = &[
     (ReceiveEncoding::Auto, "自动"),
     (ReceiveEncoding::Utf8, "UTF-8"),
-    (ReceiveEncoding::Gb18030, "GB18030"),
-    (ReceiveEncoding::Utf16Le, "UTF-16LE"),
-    (ReceiveEncoding::Utf16Be, "UTF-16BE"),
+    (ReceiveEncoding::Gb18030, "GB18030 / GBK / GB2312"),
+    (ReceiveEncoding::Utf16Le, "UTF-16 LE"),
+    (ReceiveEncoding::Utf16Be, "UTF-16 BE"),
     (ReceiveEncoding::Big5, "Big5"),
     (ReceiveEncoding::ShiftJis, "Shift_JIS"),
     (ReceiveEncoding::Windows1252, "Windows-1252"),
@@ -42,6 +51,8 @@ enum UiMsg {
     Connected {
         session: String,
         path: String,
+        config: SerialConfig,
+        created: bool,
         host: SerialHost,
         result: Result<Modem, String>,
     },
@@ -85,6 +96,16 @@ pub struct Studio {
     sessions: SessionStore,
     ports: PortTable,
     links: HashMap<String, Link>,
+    /// 会话 → 设备记录 id，用于侧边栏设备与标签的双向绑定。
+    bindings: HashMap<String, String>,
+    /// 侧边栏当前选中的设备。
+    sel_device: Option<String>,
+    /// 侧边栏是否显示「连接设置」面板（双击设备打开）。
+    side_settings: bool,
+    /// 左侧卡片栏拖动调宽中：记录按下时的指针 x 与起始宽度。
+    side_drag: Option<(f32, f32)>,
+    /// 删除已连接设备时的二次确认（设备 id + 首次点击时间）。
+    arm_remove: Option<(String, Instant)>,
     order: Vec<String>,
     tab_scroll: ScrollHandle,
     tab_colors: HashMap<String, u32>,
@@ -110,10 +131,10 @@ pub struct Studio {
     busy: bool,
     frame: Option<Frame>,
     modem: Modem,
-    scroll: UniformListScrollHandle,
+    logs: HashMap<u64, ListState>,
+    log_sig: HashMap<u64, (usize, String)>,
     last_timer: Instant,
     last_tick: Instant,
-    scrolled_lines: usize,
     subs: Vec<gpui::Subscription>,
     inbox: std::sync::mpsc::Receiver<UiMsg>,
     inbox_tx: std::sync::mpsc::Sender<UiMsg>,
@@ -165,6 +186,11 @@ impl Studio {
             sessions: SessionStore::new(),
             ports: PortTable::default(),
             links: HashMap::new(),
+            bindings: HashMap::new(),
+            sel_device: None,
+            side_settings: false,
+            side_drag: None,
+            arm_remove: None,
             order: Vec::new(),
             tab_scroll: ScrollHandle::new(),
             tab_colors: HashMap::new(),
@@ -185,10 +211,10 @@ impl Studio {
             busy: false,
             frame: None,
             modem: Modem { dtr: true, rts: false, dsr: false, cts: false, dcd: false },
-            scroll: UniformListScrollHandle::new(),
+            logs: HashMap::new(),
+            log_sig: HashMap::new(),
             last_timer: Instant::now(),
             last_tick: Instant::now(),
-            scrolled_lines: 0,
             subs,
             inbox,
             inbox_tx,
@@ -219,19 +245,31 @@ impl Studio {
         let mut dirty = false;
         while let Ok(message) = self.inbox.try_recv() {
             dirty = true;
-            let UiMsg::Connected { session, path, host, result } = message;
-                self.busy = false;
-                match result {
-                    Ok(modem) => {
-                        self.modem = modem;
-                        self.links.insert(session, Link { host, parser: FrameParser::new(), path: path.clone() });
-                        self.toast = format!("已连接 {path}");
+            let UiMsg::Connected { session, path, config, created, host, result } = message;
+            self.busy = false;
+            match result {
+                Ok(modem) => {
+                    self.modem = modem;
+                    self.links.insert(session.clone(), Link { host, parser: FrameParser::new(), path: path.clone() });
+                    let device_id = self.bind_device(&session, &config);
+                    if self.focused_session().as_deref() == Some(session.as_str()) {
+                        self.sel_device = Some(device_id);
                     }
-                    Err(error) => {
-                        self.ports.disconnect(&session);
-                        self.toast = error;
-                    }
+                    self.sync_device_online();
+                    self.save();
+                    self.toast = format!("已连接 {path}");
                 }
+                Err(error) => {
+                    self.ports.disconnect(&session);
+                    if created {
+                        // 新建的标签连接失败：回滚标签，回到配置表单并显示失败原因。
+                        self.close_session(&session);
+                        self.draft = true;
+                    }
+                    self.sync_device_online();
+                    self.toast = error;
+                }
+            }
         }
         let ids: Vec<String> = self.links.keys().cloned().collect();
         for id in ids {
@@ -256,6 +294,8 @@ impl Studio {
                 self.toast = error;
                 self.ports.disconnect(&id);
                 self.links.remove(&id);
+                self.sync_device_online();
+                self.save();
             }
         }
         if self.last_tick.elapsed() >= Duration::from_secs(1) {
@@ -294,11 +334,50 @@ impl Studio {
         }
         let mut config = self.form.clone();
         if config.path.is_empty() {
-            config.path = self.port_names.first().cloned().unwrap_or_else(|| "COM3".into());
+            config.path = self.port_names
+                .first()
+                .cloned()
+                .or_else(|| self.settings.devices.first().map(|device| device.port.clone()))
+                .unwrap_or_else(|| "COM3".into());
         }
-        let name = self.device_name.read(cx).as_str().trim().to_string();
-        let name = if name.is_empty() { config.path.clone() } else { name };
-        let session = if let Some(current) = self.focused_session().filter(|_| !self.draft) {
+        // 端口已被其他会话占用：不再新建标签/重复连接，直接切到占用它的会话。
+        if let Some(owner) = self.ports.owner(&config.path).map(str::to_owned) {
+            if self.links.contains_key(&owner) {
+                self.focus_session(&owner, cx);
+                self.draft = false;
+                self.toast = format!("{} 已被其他会话占用，已切换到该会话", config.path);
+                cx.notify();
+                return;
+            }
+            // 占位但已不在连接的残留记录，先释放。
+            self.ports.disconnect(&owner);
+        }
+        let typed = self.device_name.read(cx).as_str().trim().to_string();
+        // 复用会话优先级：选中设备绑定的会话 > 当前聚焦且未连接的会话 > 新建会话。
+        // 已连接的会话（端口占用）在前面已直接切走，这里不能把别的会话重连到新端口上。
+        let reuse = self.sel_device
+            .clone()
+            .and_then(|id| self.bound_session(&id))
+            .filter(|session| self.order.contains(session) && !self.links.contains_key(session))
+            .or_else(|| {
+                if self.draft {
+                    None
+                } else {
+                    self.focused_session().filter(|session| !self.links.contains_key(session))
+                }
+            });
+        let name = if typed.is_empty() {
+            self.sel_device
+                .as_ref()
+                .and_then(|id| self.settings.devices.iter().find(|device| &device.id == id))
+                .map(|device| device.name.clone())
+                .or_else(|| reuse.as_ref().and_then(|session| self.sessions.name(session)).map(str::to_string))
+                .unwrap_or_else(|| config.path.clone())
+        } else {
+            typed
+        };
+        let mut created = false;
+        let session = if let Some(current) = reuse {
             current
         } else {
             let id = self.sessions.create(name.clone());
@@ -306,68 +385,357 @@ impl Studio {
             self.tab_scroll.scroll_to_item(self.order.len() - 1);
             self.assign_tab_color(&id);
             self.layout = self.layout.set_session(self.focused, Some(id.clone()));
-            self.draft = false;
             self.nav_hidden = self.settings.nav_hidden;
+            created = true;
             id
         };
-        self.sessions.rename(&session, name);
         if let Err(error) = self.ports.connect(&session, &config.path) {
+            if created {
+                self.close_session(&session);
+            }
             self.toast = error;
+            cx.notify();
             return;
         }
+        self.draft = false;
+        self.sessions.rename(&session, name);
         self.sessions.reset_receive_text(&session, config.receive_encoding);
         self.settings.serial = config.clone();
         self.save();
-        self.remember_device(cx);
         self.busy = true;
         let tx = self.inbox_tx.clone();
         let opened = config.clone();
         let session_for_thread = session.clone();
         std::thread::spawn(move || {
             let host = SerialHost::spawn(worker_path(), Duration::from_secs(8), Duration::from_secs(4));
-            let result = host.open(opened);
+            let result = host.open(opened.clone());
             let _ = tx.send(UiMsg::Connected {
                 session: session_for_thread,
-                path: config.path,
+                path: opened.path.clone(),
+                config: opened,
+                created,
                 host,
                 result,
             });
         });
-        let _ = cx;
+    }
+
+    fn disconnect_session(&mut self, session: &str) {
+        if let Some(link) = self.links.remove(session) {
+            let _ = link.host.close();
+            link.host.shutdown();
+        }
+        self.ports.disconnect(session);
+        self.sync_device_online();
+        self.save();
+        self.toast = "已断开".into();
     }
 
     fn disconnect_focused(&mut self) {
         let Some(session) = self.focused_session() else { return };
-        if let Some(link) = self.links.remove(&session) {
-            let _ = link.host.close();
-            link.host.shutdown();
-        }
-        self.ports.disconnect(&session);
-        self.toast = "已断开".into();
+        self.disconnect_session(&session);
     }
 
-    fn remember_device(&mut self, cx: &mut Context<Self>) {
-        let name = self.device_name.read(cx).as_str().trim().to_string();
-        let port = self.form.path.clone();
-        let name = if name.is_empty() { port.clone() } else { name };
-        let id = format!("d-{}-{}", port, self.settings.devices.len());
-        self.settings.devices.push(DeviceRecord {
-            id,
-            name,
-            port,
-            baud_rate: self.form.baud_rate,
-            data_bits: Some(self.form.data_bits),
-            stop_bits: Some(self.form.stop_bits),
-            flow_control: Some(self.form.flow_control.clone()),
-            receive_encoding: Some(self.form.receive_encoding),
-            dtr: Some(self.form.dtr),
-            rts: Some(self.form.rts),
-            chip: "USB-SERIAL".into(),
-            tag: String::new(),
-            parity: self.form.parity.clone(),
-            online: false,
-        });
+    fn is_device_online(&self, device_id: &str) -> bool {
+        self.bindings.iter().any(|(session, device)| device == device_id && self.links.contains_key(session))
+    }
+
+    /// 设备绑定的会话：优先取正在连接的，其次取仍开着标签的。
+    fn bound_session(&self, device_id: &str) -> Option<String> {
+        let mut fallback = None;
+        for (session, device) in &self.bindings {
+            if device != device_id {
+                continue;
+            }
+            if self.links.contains_key(session) {
+                return Some(session.clone());
+            }
+            if self.order.contains(session) && fallback.is_none() {
+                fallback = Some(session.clone());
+            }
+        }
+        fallback
+    }
+
+    fn sync_device_online(&mut self) {
+        let online: Vec<String> = self.bindings
+            .iter()
+            .filter(|(session, _)| self.links.contains_key(session.as_str()))
+            .map(|(_, device)| device.clone())
+            .collect();
+        let mut changed = false;
+        for device in &mut self.settings.devices {
+            let on = online.contains(&device.id);
+            if device.online != on {
+                device.online = on;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save();
+        }
+    }
+
+    fn new_device_id(&self) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or(0);
+        format!("dev-{:x}", nanos)
+    }
+
+    /// 把一份串口配置写入设备栏：优先更新指定设备或同端口设备，没有才新建。
+    fn upsert_device(&mut self, config: &SerialConfig, name: &str, prefer_id: Option<&str>) -> String {
+        let name = name.trim();
+        let name = if name.is_empty() { config.path.clone() } else { name.to_string() };
+        let parity = parity_label(&config.parity).to_string();
+        let mut index = None;
+        if let Some(id) = prefer_id {
+            if let Some(pos) = self.settings.devices.iter().position(|device| device.id == id) {
+                let record = &self.settings.devices[pos];
+                // 端口一致，或这条设备当前没连着（允许改端口），就更新它。
+                if record.port == config.path || !self.is_device_online(&record.id) {
+                    index = Some(pos);
+                }
+            }
+        }
+        if index.is_none() {
+            index = self.settings.devices.iter().position(|device| device.port == config.path);
+        }
+        match index {
+            Some(pos) => {
+                let record = &mut self.settings.devices[pos];
+                record.name = name;
+                record.port = config.path.clone();
+                record.baud_rate = config.baud_rate;
+                record.data_bits = Some(config.data_bits);
+                record.stop_bits = Some(config.stop_bits);
+                record.flow_control = Some(config.flow_control.clone());
+                record.receive_encoding = Some(config.receive_encoding);
+                record.dtr = Some(config.dtr);
+                record.rts = Some(config.rts);
+                record.parity = parity;
+                if record.tag.is_empty() {
+                    record.tag = "串口".into();
+                }
+                if record.chip.is_empty() {
+                    record.chip = "USB-SERIAL".into();
+                }
+                record.id.clone()
+            }
+            None => {
+                let id = self.new_device_id();
+                self.settings.devices.push(DeviceRecord {
+                    id: id.clone(),
+                    name,
+                    port: config.path.clone(),
+                    baud_rate: config.baud_rate,
+                    data_bits: Some(config.data_bits),
+                    stop_bits: Some(config.stop_bits),
+                    flow_control: Some(config.flow_control.clone()),
+                    receive_encoding: Some(config.receive_encoding),
+                    dtr: Some(config.dtr),
+                    rts: Some(config.rts),
+                    chip: "USB-SERIAL".into(),
+                    tag: "串口".into(),
+                    parity,
+                    online: false,
+                });
+                id
+            }
+        }
+    }
+
+    /// 连接成功后把会话绑定到设备栏（没有就新建一条），并同步在线状态。
+    fn bind_device(&mut self, session: &str, config: &SerialConfig) -> String {
+        let name = self.sessions.name(session).map(str::to_string).unwrap_or_else(|| config.path.clone());
+        let prefer = self.sel_device.clone();
+        let id = self.upsert_device(config, &name, prefer.as_deref());
+        self.bindings.insert(session.to_string(), id.clone());
+        id
+    }
+
+    /// 「+ 保存到设备栏」：只保存当前表单参数，不连接。
+    fn save_device_only(&mut self, cx: &mut Context<Self>) {
+        let mut config = self.form.clone();
+        if config.path.is_empty() {
+            config.path = self.settings.devices.first().map(|device| device.port.clone()).unwrap_or_default();
+        }
+        if config.path.is_empty() {
+            self.toast = "没有可保存的端口 · 请先选择端口".into();
+            return;
+        }
+        let typed = self.device_name.read(cx).as_str().trim().to_string();
+        let fallback = self.sel_device
+            .as_ref()
+            .and_then(|id| self.settings.devices.iter().find(|device| &device.id == id))
+            .map(|device| device.name.clone())
+            .unwrap_or_else(|| config.path.clone());
+        let name = if typed.is_empty() { fallback } else { typed };
+        let prefer = self.sel_device.clone();
+        let id = self.upsert_device(&config, &name, prefer.as_deref());
+        self.sel_device = Some(id);
+        self.sync_device_online();
         self.save();
+        let name = self.sel_device
+            .as_ref()
+            .and_then(|id| self.settings.devices.iter().find(|device| &device.id == id))
+            .map(|device| device.name.clone())
+            .unwrap_or_else(|| name.clone());
+        self.toast = format!("已保存「{name}」的配置");
+        cx.notify();
+    }
+
+    fn fill_form_from_device(&mut self, device: &DeviceRecord, cx: &mut Context<Self>) {
+        self.form.path = device.port.clone();
+        self.form.baud_rate = device.baud_rate;
+        self.form.data_bits = device.data_bits.unwrap_or(8);
+        self.form.stop_bits = device.stop_bits.unwrap_or(1.0);
+        self.form.parity = normalize_parity(&device.parity);
+        self.form.flow_control = device.flow_control.clone().unwrap_or_else(|| "none".into());
+        self.form.receive_encoding = device.receive_encoding.unwrap_or(ReceiveEncoding::Auto);
+        self.form.dtr = device.dtr.unwrap_or(true);
+        self.form.rts = device.rts.unwrap_or(false);
+        let name = device.name.clone();
+        self.device_name.update(cx, |state, cx| state.emplace(&name, cx));
+    }
+
+    /// 切到某个会话：把它放到当前窗格里并聚焦（串口信息界面）。
+    fn focus_session(&mut self, session: &str, cx: &mut Context<Self>) {
+        if let Some(pane) = self.layout.pane_of_session(session) {
+            self.focused = pane;
+        } else if self.order.iter().any(|id| id == session) {
+            let pane = self.focused;
+            self.layout = self.layout.set_session(pane, Some(session.to_string()));
+        } else {
+            return;
+        }
+        self.draft = false;
+        self.sel_device = self.bindings.get(session).cloned();
+        if let Some(device) = self.sel_device
+            .clone()
+            .and_then(|id| self.settings.devices.iter().find(|device| device.id == id))
+            .cloned()
+        {
+            self.fill_form_from_device(&device, cx);
+        }
+    }
+
+    /// 侧边栏设备条目：单击切到串口信息界面（未连接则进入配置表单），双击在侧边栏打开连接设置。
+    fn open_device(&mut self, device_id: &str, show_config: bool, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(device) = self.settings.devices.iter().find(|device| device.id == device_id).cloned() else {
+            return;
+        };
+        self.sel_device = Some(device.id.clone());
+        self.fill_form_from_device(&device, cx);
+        self.picker = None;
+        if show_config {
+            self.side_settings = true;
+            self.nav_hidden = false;
+            if let Some(session) = self.bound_session(&device.id).filter(|session| self.links.contains_key(session)) {
+                self.focus_session(&session, cx);
+                self.sel_device = Some(device.id.clone());
+            } else if self.order.is_empty() {
+                self.draft = true;
+            }
+            return;
+        }
+        self.side_settings = false;
+        if let Some(session) = self.bound_session(&device.id).filter(|session| self.links.contains_key(session)) {
+            self.focus_session(&session, cx);
+            self.sel_device = Some(device.id.clone());
+        } else {
+            self.draft = true;
+        }
+    }
+
+    /// 左侧卡片栏当前宽度（限制在上下限之间）。
+    fn side_width(&self) -> f32 {
+        self.settings.side_width.clamp(SIDE_MIN_WIDTH, SIDE_MAX_WIDTH)
+    }
+
+    fn finish_side_drag(&mut self) {
+        if self.side_drag.take().is_some() {
+            self.settings.side_width = self.side_width();
+            self.save();
+        }
+    }
+
+    /// 侧边栏与主区域之间的拖动条：左右拖动调整左侧卡片栏宽度。
+    fn side_resizer(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let active = self.side_drag.is_some();
+        let acc = theme.acc;
+        div()
+            .id("side-resizer")
+            .w(px(PANEL_GAP))
+            .h_full()
+            .flex_none()
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .hover(move |style| style.bg(rgba((acc << 8) | 0x22)))
+            .child(
+                div()
+                    .w(px(2.))
+                    .h_full()
+                    .rounded(px(1.))
+                    .bg(if active { rgb(theme.acc) } else { rgba(0x00000000) }),
+            )
+            .on_mouse_down(MouseButton::Left, cx.listener(|studio, event: &gpui::MouseDownEvent, _, cx| {
+                studio.side_drag = Some((event.position.x.as_f32(), studio.side_width()));
+                studio.picker = None;
+                studio.menu = None;
+                cx.stop_propagation();
+                cx.notify();
+            }))
+    }
+
+    fn start_new_session(&mut self, cx: &mut Context<Self>) {
+        self.draft = true;
+        self.sel_device = None;
+        self.picker = None;
+        // 直接进入主区域的新建串口会话表单（侧边栏保持设备列表），不再经过“连接设置在左侧边栏”的过渡页。
+        self.side_settings = false;
+        self.device_name.update(cx, |state, cx| state.emplace("", cx));
+    }
+
+    fn remove_device(&mut self, device_id: &str, _cx: &mut Context<Self>) {
+        let name = self.settings.devices
+            .iter()
+            .find(|device| device.id == device_id)
+            .map(|device| device.name.clone())
+            .unwrap_or_default();
+        if self.is_device_online(device_id) {
+            let armed = matches!(
+                &self.arm_remove,
+                Some((id, at)) if id == device_id && at.elapsed() < Duration::from_secs(3)
+            );
+            if !armed {
+                self.arm_remove = Some((device_id.to_string(), Instant::now()));
+                self.toast = format!("「{name}」正在连接 · 再点一次 × 确认删除并断开");
+                return;
+            }
+        }
+        self.arm_remove = None;
+        let sessions: Vec<String> = self.bindings
+            .iter()
+            .filter(|(_, device)| device.as_str() == device_id)
+            .map(|(session, _)| session.clone())
+            .collect();
+        for session in sessions {
+            self.bindings.remove(&session);
+            self.close_session(&session);
+        }
+        self.settings.devices.retain(|device| device.id != device_id);
+        if self.sel_device.as_deref() == Some(device_id) {
+            self.sel_device = None;
+            self.side_settings = false;
+        }
+        self.save();
+        self.toast = format!("已删除会话「{name}」");
     }
 
     fn send_focused(&mut self, cx: &mut Context<Self>) {
@@ -492,6 +860,7 @@ impl Studio {
             link.host.shutdown();
         }
         self.ports.disconnect(session);
+        self.bindings.remove(session);
         self.sessions.remove(session);
         self.order.retain(|id| id != session);
         self.tab_colors.remove(session);
@@ -499,9 +868,16 @@ impl Studio {
         for pane in panes {
             self.layout = self.layout.set_session(pane, None);
         }
+        // 当前窗格空出来后，挂到剩下的第一个会话上，避免主区域空白。
+        if self.layout.session_of(self.focused).flatten().is_none() {
+            if let Some(next) = self.order.first().cloned() {
+                self.layout = self.layout.set_session(self.focused, Some(next));
+            }
+        }
+        self.sync_device_online();
+        self.save();
         if self.order.is_empty() {
             self.draft = true;
-            self.nav_hidden = true;
         }
     }
 }
@@ -547,18 +923,53 @@ impl Render for Studio {
                 studio.picker = None;
                 cx.notify();
             }))
+            .on_mouse_move(cx.listener(|studio, event: &gpui::MouseMoveEvent, _, cx| {
+                let Some((start_x, start_w)) = studio.side_drag else { return };
+                if event.pressed_button != Some(MouseButton::Left) {
+                    studio.finish_side_drag();
+                    cx.notify();
+                    return;
+                }
+                let width = (start_w + (event.position.x.as_f32() - start_x))
+                    .clamp(SIDE_MIN_WIDTH, SIDE_MAX_WIDTH);
+                if (width - studio.settings.side_width).abs() > 0.25 {
+                    studio.settings.side_width = width;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(MouseButton::Left, cx.listener(|studio, _, _, cx| {
+                if studio.side_drag.is_some() {
+                    studio.finish_side_drag();
+                    cx.notify();
+                }
+            }))
             .child(self.titlebar(theme, window, cx))
             .child(
                 div()
                     .flex()
                     .flex_1()
-                    .gap(px(PANEL_GAP))
-                    .p(px(PANEL_GAP))
+                    .px(px(FRAME_PAD_X))
+                    .pt(px(FRAME_PAD_TOP))
+                    .pb(px(FRAME_PAD_BOTTOM))
                     .min_h(px(0.))
-                    .when(!self.nav_hidden, |row| row.child(self.sidebar(theme, cx)))
+                    .when(!self.nav_hidden, |row| {
+                        row.child(self.sidebar(theme, cx))
+                            .child(self.side_resizer(theme, cx))
+                    })
                     .child(self.main_column(theme, multi, window, cx))
-                    .when(!self.insp_hidden, |row| row.child(self.inspector(theme, cx))),
+                    .when(!self.insp_hidden, |row| {
+                        row.child(self.inspector(theme, cx).ml(px(PANEL_GAP)))
+                    }),
             )
+            // 状态提示固定悬浮在窗口右下角，不再挤占主区域顶部。
+            .when(!self.toast.is_empty(), |root| {
+                root.child(deferred(
+                    self.toast_bar(theme, cx)
+                        .absolute()
+                        .bottom(px(12.))
+                        .right(px(12.)),
+                ))
+            })
             .children(self.menu.as_ref().map(|(x, y, session)| self.context_menu(theme, *x, *y, session.clone(), cx)))
     }
 }
@@ -571,8 +982,8 @@ impl Studio {
             .flex()
             .items_center()
             .gap(px(8.))
-            .pl(px(PANEL_GAP + 8.))
-            .pr(px(PANEL_GAP))
+            .pl(px(FRAME_PAD_X + 8.))
+            .pr(px(FRAME_PAD_X))
             .bg(rgb(theme.bg1))
             .id("titlebar");
         let linked = studio_connected(self);
@@ -597,36 +1008,45 @@ impl Studio {
             .items_center()
             .gap(px(8.))
             .h_full()
-            .window_control_area(WindowControlArea::Drag)
-            .when(!self.order.is_empty(), |drag| drag.child(self.session_tabs(theme, cx)));
-        let drag = drag.child(
-            div()
-                .id("tab-add")
-                .size(px(TITLE_CONTROL_SIZE))
-                .flex_none()
-                .rounded(px(7.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .border_1()
-                .border_color(rgba(theme.line))
-                .hover(|style| style.bg(rgb(theme.bg3)))
-                .child(plus_icon(rgb(theme.t1)))
-                .on_mouse_down(MouseButton::Left, cx.listener(|studio, _, _, cx| {
-                    studio.draft = true;
-                    cx.stop_propagation();
-                    cx.notify();
-                })),
-        );
+            .when(!self.order.is_empty(), |drag| drag.child(self.session_tabs(theme, cx)))
+            .child(
+                div()
+                    .id("tab-add")
+                    .size(px(TITLE_CONTROL_SIZE))
+                    .flex_none()
+                    .rounded(px(7.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .border_1()
+                    .border_color(rgba(theme.line))
+                    .hover(|style| style.bg(rgb(theme.bg3)))
+                    .child(plus_icon(rgb(theme.t1)))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|studio, _, _, cx| {
+                        studio.start_new_session(cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            // 只有标签右侧的空白区域注册为窗口拖动区。若把 Drag 挂到包住标签的容器上，
+            // 命中路径里会带上 Drag hitbox，Windows 会把标签点击当成标题栏拖动直接吞掉。
+            .child(
+                div()
+                    .id("title-drag-space")
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag),
+            );
         bar = bar.child(drag);
-        bar = bar.child(self.tool_button("insp-toggle", theme, ToolIcon::PanelRight, !self.insp_hidden, true, cx.listener(|studio, _, _, cx| {
+        bar = bar.child(self.tool_button("insp-toggle", theme, ToolIcon::PanelRight, !self.insp_hidden, cx.listener(|studio, _, _, cx| {
             studio.insp_hidden = !studio.insp_hidden;
             studio.settings.insp_hidden = studio.insp_hidden;
             studio.save();
             cx.notify();
         })));
-        bar = bar.child(self.tool_button("send-toggle", theme, ToolIcon::PanelBottom, !self.send_hidden, true, cx.listener(|studio, _, _, cx| {
+        bar = bar.child(self.tool_button("send-toggle", theme, ToolIcon::PanelBottom, !self.send_hidden, cx.listener(|studio, _, _, cx| {
             studio.send_hidden = !studio.send_hidden;
             studio.settings.send_hidden = studio.send_hidden;
             studio.save();
@@ -708,10 +1128,7 @@ impl Studio {
                     })),
             )
             .on_mouse_down(MouseButton::Left, cx.listener(move |studio, _, _, cx| {
-                if let Some(pane) = studio.layout.pane_of_session(&session) {
-                    studio.focused = pane;
-                    studio.draft = false;
-                }
+                studio.focus_session(&session, cx);
                 cx.notify();
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(move |studio, event: &gpui::MouseDownEvent, _, cx| {
@@ -737,16 +1154,15 @@ impl Studio {
             .on_click(handler)
     }
 
-    fn tool_button(&self, id: &'static str, theme: &Palette, icon: ToolIcon, on: bool, glow_when_closed: bool, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
-        let closed = glow_when_closed && !on;
+    fn tool_button(&self, id: &'static str, theme: &Palette, icon: ToolIcon, on: bool, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
         let color = if on { theme.t1 } else { theme.t2 };
         let mut button = title_button(id)
             .bg(rgb(if on { theme.bg3 } else { theme.bg1 }))
             .hover(|style| style.bg(rgb(theme.bg3)))
             .child(tool_icon(icon, color))
             .on_click(handler);
-        if closed {
-            button = button.border_1().border_color(rgb(0x4C8DFF));
+        if on {
+            button = button.border_1().border_color(rgb(theme.acc));
         }
         button
     }
@@ -754,9 +1170,8 @@ impl Studio {
     fn sidebar(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         let query = self.search.read(cx).as_str().to_lowercase();
         let count = self.settings.devices.len();
-        let linked = studio_connected(self);
-        let wave = if linked { theme.ok } else { theme.err };
-        let mut side = side_panel(theme);
+        let mut side = side_panel(theme, self.side_width());
+        // 窄栏只保留一个插头按钮（原顶部脉冲方块与下方插头重复，按截图要求合并为插头按钮）。
         side = side.child(
             div()
                 .w(px(46.))
@@ -770,25 +1185,26 @@ impl Studio {
                 .border_color(rgba(theme.line))
                 .child(
                     div()
+                        .id("rail-devices")
                         .size(px(32.))
                         .rounded(px(8.))
-                        .bg(rgba((wave << 8) | 0x33))
+                        .bg(if self.side_settings { rgb(theme.bg3) } else { rgba((theme.ok << 8) | 0x2e) })
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(pulse_icon(rgb(wave))),
-                )
-                .child(
-                    div()
-                        .size(px(32.))
-                        .rounded(px(8.))
-                        .bg(rgba((theme.ok << 8) | 0x2e))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(plug_icon(rgb(theme.ok))),
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.bg3)))
+                        .child(plug_icon(rgb(if self.side_settings { theme.t2 } else { theme.ok })))
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.side_settings = false;
+                            studio.picker = None;
+                            cx.notify();
+                        })),
                 ),
         );
+        if self.side_settings {
+            return side.child(self.sidebar_settings(theme, cx));
+        }
         let mut body = div().flex_1().flex().flex_col().min_w(px(0.));
         body = body.child(
             div().px(px(12.)).pt(px(8.)).flex().items_center().gap(px(8.))
@@ -809,7 +1225,7 @@ impl Studio {
                         .hover(|style| style.bg(rgb(theme.bg3)))
                         .child(plus_icon(rgb(theme.t1)))
                         .on_click(cx.listener(|studio, _, _, cx| {
-                            studio.draft = true;
+                            studio.start_new_session(cx);
                             cx.notify();
                         })),
                 ),
@@ -875,9 +1291,13 @@ impl Studio {
                 continue;
             }
             shown += 1;
-            let port = device.port.clone();
-            let baud = device.baud_rate;
+            let online = self.is_device_online(&device.id);
+            let selected = self.sel_device.as_deref() == Some(device.id.as_str());
+            let armed = matches!(&self.arm_remove, Some((id, at)) if id == &device.id && at.elapsed() < Duration::from_secs(3));
+            let click_id = device.id.clone();
             let remove_id = device.id.clone();
+            let sub = format!("{} · {} {}", device.port, device.baud_rate, framing_label(&device));
+            let tag = device.tag.clone();
             list = list.child(
                 div()
                     .id(SharedString::from(device.id.clone()))
@@ -889,28 +1309,32 @@ impl Studio {
                     .items_center()
                     .gap(px(8.))
                     .cursor_pointer()
+                    .when(selected, |row| row.bg(rgb(theme.bg3)))
                     .hover(|style| style.bg(rgb(theme.bg2)))
-                    .child(div().size(px(6.)).rounded_full().bg(rgb(theme.ok)))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(if online { theme.ok } else { theme.t3 })))
                     .child(
                         div().flex_1().min_w(px(0.)).flex().flex_col()
                             .child(div().truncate().child(device.name.clone()))
-                            .child(div().truncate().text_size(px(11.)).line_height(px(17.)).text_color(rgb(theme.t3)).child(format!("{port} · {baud} 8N1"))),
+                            .child(div().truncate().text_size(px(11.)).line_height(px(17.)).text_color(rgb(theme.t3)).child(sub)),
                     )
-                    .on_click(cx.listener(move |studio, _, _, cx| {
-                        studio.form.path = port.clone();
-                        studio.form.baud_rate = baud;
-                        studio.draft = true;
+                    .when(!tag.is_empty(), |row| row.child(div().flex_none().text_size(px(10.)).text_color(rgb(theme.t3)).child(tag)))
+                    .on_click(cx.listener(move |studio, event: &gpui::ClickEvent, _, cx| {
+                        if event.click_count() >= 2 {
+                            studio.open_device(&click_id, true, cx);
+                        } else {
+                            studio.open_device(&click_id, false, cx);
+                        }
                         cx.notify();
                     }))
                     .child(
                         div()
                             .id(SharedString::from(format!("drop-{remove_id}")))
                             .px(px(4.))
-                            .text_color(rgb(theme.t3))
-                            .child("×")
+                            .text_size(px(if armed { 11. } else { 13. }))
+                            .text_color(rgb(if armed { theme.err } else { theme.t3 }))
+                            .child(if armed { "确认" } else { "×" })
                             .on_mouse_down(MouseButton::Left, cx.listener(move |studio, _, _, cx| {
-                                studio.settings.devices.retain(|device| device.id != remove_id);
-                                studio.save();
+                                studio.remove_device(&remove_id, cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             })),
@@ -1012,12 +1436,182 @@ impl Studio {
                         .child("+")
                         .child("新建会话")
                         .on_click(cx.listener(|studio, _, _, cx| {
-                            studio.draft = true;
+                            studio.start_new_session(cx);
                             cx.notify();
                         })),
                 ),
         );
         side.child(body)
+    }
+
+    fn is_side_connected(&self) -> bool {
+        match &self.sel_device {
+            Some(id) => self.is_device_online(id),
+            None => studio_connected(self),
+        }
+    }
+
+    fn side_target_session(&self) -> Option<String> {
+        match &self.sel_device {
+            Some(id) => self.bound_session(id).filter(|session| self.links.contains_key(session)),
+            None => self.focused_session().filter(|session| self.links.contains_key(session)),
+        }
+    }
+
+    /// 侧边栏「连接设置」面板：双击设备条目打开。
+    fn sidebar_settings(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let port_tag = self.sel_device
+            .clone()
+            .and_then(|id| self.settings.devices.iter().find(|device| device.id == id))
+            .map(|device| device.port.clone())
+            .unwrap_or_else(|| self.form.path.clone());
+        let connected = self.is_side_connected();
+        let mut body = div().flex_1().flex().flex_col().min_w(px(0.));
+        body = body.child(
+            div().px(px(8.)).pt(px(8.)).pb(px(6.)).flex().items_center().gap(px(4.))
+                .child(
+                    div()
+                        .id("settings-back")
+                        .px(px(6.))
+                        .h(px(26.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme.t2))
+                        .hover(|style| style.bg(rgb(theme.bg3)).text_color(rgb(theme.t1)))
+                        .child("← 设备")
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.side_settings = false;
+                            studio.picker = None;
+                            cx.notify();
+                        })),
+                )
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("连接设置"))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .px(px(6.))
+                        .rounded(px(8.))
+                        .bg(rgb(theme.bg3))
+                        .text_size(px(11.))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme.t2))
+                        .child(port_tag),
+                ),
+        );
+        let badge = if connected { theme.ok } else { theme.t3 };
+        let mut form = div()
+            .id("side-settings-form")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .px(px(12.))
+            .pb(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(9.));
+        form = form.child(
+            div()
+                .h(px(30.))
+                .rounded(px(8.))
+                .bg(rgba((badge << 8) | 0x22))
+                .border_1()
+                .border_color(rgba((badge << 8) | 0x66))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .child(div().size(px(6.)).rounded_full().bg(rgb(badge)))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(rgb(badge))
+                        .child(if connected { "CONNECTED" } else { "DISCONNECTED" }),
+                ),
+        );
+        form = form.child(self.labeled(
+            theme,
+            "名称",
+            text_input("device-name")
+                .state(self.device_name.downgrade())
+                .placeholder("给这个设备起个名字，留空则用端口名")
+                .placeholder_color(rgb(theme.t3))
+                .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                .w_full()
+                .h(px(34.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(rgb(theme.bg0))
+                .border_1()
+                .border_color(rgba(theme.line))
+                .font_family("Microsoft YaHei")
+                .text_size(px(13.))
+                .line_height(px(16.))
+                .whitespace(gpui::WhiteSpace::Nowrap)
+                .overflow_hidden(),
+        ));
+        form = form.child(self.choice(theme, "端口", &self.form.path, Picker::Port, cx));
+        form = form.child(self.choice(theme, "波特率", &self.form.baud_rate.to_string(), Picker::Baud, cx));
+        form = form.child(
+            div().flex().gap(px(8.))
+                .child(div().flex_1().child(self.choice(theme, "数据位", &self.form.data_bits.to_string(), Picker::Data, cx)))
+                .child(div().flex_1().child(self.choice(theme, "停止位", &stop_label(self.form.stop_bits), Picker::Stop, cx))),
+        );
+        form = form.child(
+            div().flex().gap(px(8.))
+                .child(div().flex_1().child(self.choice(theme, "校验位", parity_label(&self.form.parity), Picker::Parity, cx)))
+                .child(div().flex_1().child(self.choice(theme, "流控", flow_label(&self.form.flow_control), Picker::Flow, cx))),
+        );
+        form = form.child(self.choice(theme, "接收编码", encoding_label(self.form.receive_encoding), Picker::Encoding, cx));
+        form = form.child(self.labeled(theme, "信号线", self.signal_row(theme, cx)));
+        let connect_label = if self.busy { "正在连接…" } else if connected { "断开连接" } else { "连接端口" };
+        form = form.child(
+            div()
+                .id("side-connect")
+                .h(px(36.))
+                .rounded(px(8.))
+                .bg(rgb(if self.busy { theme.bg3 } else { theme.acc }))
+                .text_color(rgb(if self.busy { theme.t2 } else { accent_text(theme) }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .child(connect_label)
+                .on_click(cx.listener(|studio, _, _, cx| {
+                    if studio.busy {
+                        return;
+                    }
+                    if studio.is_side_connected() {
+                        if let Some(session) = studio.side_target_session() {
+                            studio.disconnect_session(&session);
+                        }
+                    } else {
+                        studio.connect(cx);
+                    }
+                    cx.notify();
+                })),
+        );
+        form = form.child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("修改参数后需重新连接生效"));
+        form = form.child(
+            div()
+                .id("side-save-device")
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(rgb(theme.t2))
+                .child("+ 保存到设备栏")
+                .on_click(cx.listener(|studio, _, _, cx| {
+                    studio.save_device_only(cx);
+                })),
+        );
+        body.child(form)
     }
 
     fn fill_send(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -1073,11 +1667,12 @@ impl Studio {
         if !self.draft && !multi {
             column = column.child(self.toolbar(theme, false, cx));
         }
-        if !self.toast.is_empty() {
-            column = column.child(self.toast_bar(theme, cx));
-        }
         if self.draft {
-            column = column.child(self.empty_state(theme, cx));
+            if self.side_settings {
+                column = column.child(self.settings_away(theme, cx));
+            } else {
+                column = column.child(self.empty_state(theme, cx));
+            }
         } else if multi {
             column = column.child(self.render_node(&self.layout.clone(), theme, window, cx).flex_1());
         } else {
@@ -1087,6 +1682,58 @@ impl Studio {
             }
         }
         column
+    }
+
+    fn settings_away(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .max_w(px(380.))
+                    .p(px(20.))
+                    .rounded(px(12.))
+                    .bg(rgb(theme.bg1))
+                    .border_1()
+                    .border_color(rgba(theme.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(div().text_size(px(15.)).font_weight(gpui::FontWeight::SEMIBOLD).child("连接设置在左侧边栏"))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .line_height(px(20.))
+                            .text_color(rgb(theme.t3))
+                            .child("选好端口和串口参数后点击「连接端口」，连接成功后该会话会保存到「设备」栏。"),
+                    )
+                    .child(
+                        div()
+                            .id("away-new")
+                            .h(px(32.))
+                            .mt(px(4.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme.bg3))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(12.))
+                            .text_color(rgb(theme.t1))
+                            .child("新建串口会话")
+                            .on_click(cx.listener(|studio, _, _, cx| {
+                                studio.side_settings = false;
+                                studio.sel_device = None;
+                                studio.draft = true;
+                                studio.picker = None;
+                                studio.device_name.update(cx, |state, cx| state.emplace("", cx));
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     fn empty_state(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -1112,7 +1759,7 @@ impl Studio {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child("新建串口会话"))
+                    .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child(if self.sel_device.is_some() { "串口会话配置" } else { "新建串口会话" }))
                     .child(div().text_size(px(12.)).text_color(rgb(theme.t2)).child("确认串口参数后，点击「连接端口」。"))
                     .child(div().text_size(px(12.)).line_height(px(20.)).text_color(rgb(theme.t3)).child("电脑上现在没有任何串口设备在线。请插上开发板或 USB 转串口，然后点左下角「刷新端口」。"))
                     .child(
@@ -1200,9 +1847,7 @@ impl Studio {
                             .text_color(rgb(theme.t2))
                             .child("+ 保存到设备栏")
                             .on_click(cx.listener(|studio, _, _, cx| {
-                                studio.remember_device(cx);
-                                studio.toast = "已保存配置，没有打开端口".into();
-                                cx.notify();
+                                studio.save_device_only(cx);
                             })),
                     ),
             )
@@ -1224,7 +1869,7 @@ impl Studio {
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
-                .child(value.to_string())
+                .child(div().min_w(px(0.)).truncate().child(value.to_string()))
                 .child(chevron_down(rgb(theme.t2)))
                 .id(label)
                 .on_click(cx.listener(move |studio, _, _, cx| {
@@ -1259,10 +1904,23 @@ impl Studio {
             .overflow_y_scroll();
         match picker {
             Picker::Port => {
-                let ports = if self.port_names.is_empty() { vec!["COM3".into()] } else { self.port_names.clone() };
+                let mut ports = if self.port_names.is_empty() { vec!["COM3".into()] } else { self.port_names.clone() };
+                for device in &self.settings.devices {
+                    if !device.port.is_empty() && !ports.contains(&device.port) {
+                        ports.push(device.port.clone());
+                    }
+                }
+                if !self.form.path.is_empty() && !ports.contains(&self.form.path) {
+                    ports.push(self.form.path.clone());
+                }
                 for port in ports {
                     let value = port.clone();
-                    list = list.child(self.option(theme, port, cx.listener(move |studio, _, _, cx| {
+                    let label = if self.ports.owner(&port).is_some() {
+                        format!("{port} · 已连接")
+                    } else {
+                        port
+                    };
+                    list = list.child(self.option(theme, label, cx.listener(move |studio, _, _, cx| {
                         studio.form.path = value.clone();
                         studio.picker = None;
                         cx.notify();
@@ -1460,8 +2118,15 @@ impl Studio {
         actions = actions.child(self.icon_button(SharedString::from(format!("link-{pane}")), theme, if studio_connected(self) { "断开" } else { "设置" }, cx.listener(|studio, _, _, cx| {
             if studio.focused_session().is_some_and(|id| studio.links.contains_key(&id)) {
                 studio.disconnect_focused();
-            } else {
-                studio.draft = true;
+            } else if let Some(session) = studio.focused_session() {
+                if let Some(device_id) = studio.bindings.get(&session).cloned() {
+                    studio.open_device(&device_id, true, cx);
+                } else {
+                    studio.sel_device = None;
+                    studio.draft = true;
+                    studio.side_settings = false;
+                    studio.nav_hidden = false;
+                }
             }
             cx.notify();
         })));
@@ -1512,22 +2177,50 @@ impl Studio {
             .on_click(handler)
     }
 
-    fn log_or_hex(&mut self, theme: &Palette, pane: u64, _cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn log_or_hex(&mut self, theme: &Palette, pane: u64, _cx: &mut Context<Self>) -> gpui::Div {
         let ui = self.panes.get(&pane).cloned_filters();
         let session = self.layout.session_of(pane).flatten();
         if ui.hex {
-            return self.hex_view(theme, session.as_deref());
+            return div()
+                .flex_1()
+                .min_h(px(0.))
+                .flex()
+                .flex_col()
+                .child(self.hex_view(theme, session.as_deref()).flex_1());
         }
         let lines = session.as_deref().map(|id| self.sessions.visible_lines(id)).unwrap_or_default();
         let shown: Vec<LogLine> = lines.into_iter().filter(|line| filter_on(&ui.filters, line.dir)).collect();
-        if ui.auto_scroll && !shown.is_empty() && shown.len() != self.scrolled_lines {
-            self.scrolled_lines = shown.len();
-            self.scroll.scroll_to_item(shown.len() - 1, ScrollStrategy::Bottom);
+        let count = shown.len();
+        let last_sig = shown
+            .last()
+            .map(|line| format!("{}\u{1}{}", line.ts, line.text))
+            .unwrap_or_default();
+        let state = self.logs
+            .entry(pane)
+            .or_insert_with(|| ListState::new(0, ListAlignment::Bottom, px(240.)))
+            .clone();
+        let previous = self.log_sig.get(&pane).cloned();
+        match &previous {
+            Some((prev_count, prev_last)) if *prev_count == count => {
+                // 行数不变但最后一行内容变了（例如 \r 覆写）：重新量最后一行的高度。
+                if prev_last != &last_sig && count > 0 {
+                    state.remeasure_items(count - 1..count);
+                }
+            }
+            Some((prev_count, _)) if count > *prev_count && count - *prev_count <= 256 => {
+                state.splice(*prev_count..*prev_count, count - *prev_count);
+            }
+            _ => state.reset(count),
+        }
+        self.log_sig.insert(pane, (count, last_sig));
+        if ui.auto_scroll && count > 0 && previous.as_ref().map(|(prev, _)| *prev) != Some(count) {
+            state.scroll_to_end();
         }
         let show_ts = ui.show_ts;
         let font = theme::font_family(&self.settings.font);
         let size = self.settings.font_size as f32;
-        let count = shown.len();
+        // 行高 = 字号 × 1.75；自动换行后的每一行沿用同一行高，保证多行文本间距一致。
+        let row_height = size * 1.75;
         let rx_color = theme.rx;
         let tx_color = theme.tx;
         let warn_color = theme.warn;
@@ -1536,41 +2229,49 @@ impl Studio {
         let time_color = theme.t3;
         let log_color = theme.log;
         div()
-            .id("log-pane")
             .flex_1()
             .min_h(px(0.))
             .bg(rgb(theme.bg0))
             .font_family(font)
             .text_size(px(size))
             .child(
-                uniform_list("log", count, move |range, window, _| {
+                list(state, move |index, window, _| {
                     let widest_label = LogDir::Warn.label();
                     let run = window.text_style().to_run(widest_label.len());
                     let dir_width = window.text_system()
                         .shape_line(widest_label.into(), px(size), &[run])
                         .width.ceil();
-                    range.map(|index| {
-                        let line = &shown[index];
-                        let color = match line.dir {
-                            LogDir::Rx => rx_color,
-                            LogDir::Tx => tx_color,
-                            LogDir::Warn => warn_color,
-                            LogDir::Err => err_color,
-                            LogDir::Sys => sys_color,
-                        };
-                        div()
-                            .h(px(size * 1.45))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(12.))
-                            .when(show_ts, |row| row.child(div().flex_none().text_color(rgb(time_color)).child(line.ts.clone())))
-                            .child(div().flex_none().w(dir_width).text_color(rgb(color)).child(line.dir.label()))
-                            .child(div().flex_1().text_color(rgb(log_color)).child(line.text.clone()))
-                    }).collect()
+                    let line = &shown[index];
+                    let color = match line.dir {
+                        LogDir::Rx => rx_color,
+                        LogDir::Tx => tx_color,
+                        LogDir::Warn => warn_color,
+                        LogDir::Err => err_color,
+                        LogDir::Sys => sys_color,
+                    };
+                    // 去掉行首尾空白保证正文从同一列开始；超长行按可用宽度自动换行。
+                    let message = line.text.trim().to_string();
+                    div()
+                        .w_full()
+                        .min_h(px(row_height))
+                        .line_height(px(row_height))
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .px(px(12.))
+                        .when(show_ts, |row| row.child(div().flex_none().text_color(rgb(time_color)).child(line.ts.clone())))
+                        .child(div().flex_none().w(dir_width).text_color(rgb(color)).child(line.dir.label()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .whitespace(gpui::WhiteSpace::Normal)
+                                .text_color(rgb(log_color))
+                                .child(message),
+                        )
+                        .into_any_element()
                 })
-                .size_full()
-                .track_scroll(&self.scroll),
+                .size_full(),
             )
     }
 
@@ -1752,7 +2453,7 @@ impl Studio {
         } else {
             content.child(self.inspector_overview(theme))
         };
-        side_panel(theme)
+        side_panel(theme, SIDE_PANEL_WIDTH)
             .id("inspector")
             .flex_col()
             .child(self.inspector_tabs(theme, cx))
@@ -2047,15 +2748,15 @@ impl Studio {
             .flex()
             .items_center()
             .gap(px(8.))
-            .ml_auto()
-            .max_w_full()
+            .max_w(px(460.))
             .pl(px(10.))
             .pr(px(4.))
-            .py(px(4.))
+            .py(px(6.))
             .rounded(px(8.))
             .bg(rgb(theme.bg1))
             .border_1()
-            .border_color(rgba(theme.line))
+            .border_color(rgba(theme.line2))
+            .shadow(vec![gpui::BoxShadow::new(px(0.), px(6.), rgba(0x00000066)).blur_radius(px(20.))])
             .text_size(px(12.))
             .text_color(rgb(theme.t2))
             .child(system_icon("\u{e946}", 12.).text_color(rgb(theme.acc)))
@@ -2100,7 +2801,8 @@ impl Studio {
 }
 
 fn studio_connected(studio: &Studio) -> bool {
-    studio.focused_session().is_some_and(|id| studio.links.contains_key(&id))
+    // 草稿（新建/配置表单）状态下不把当前会话的连接状态算到表单上。
+    !studio.draft && studio.focused_session().is_some_and(|id| studio.links.contains_key(&id))
 }
 
 fn filter_on(filters: &Filters, dir: LogDir) -> bool {
@@ -2122,13 +2824,31 @@ fn stop_label(value: f32) -> String {
 }
 
 fn parity_label(value: &str) -> &'static str {
-    match value {
+    match value.to_ascii_lowercase().as_str() {
         "odd" => "Odd",
         "even" => "Even",
         "mark" => "Mark",
         "space" => "Space",
         _ => "None",
     }
+}
+
+fn normalize_parity(value: &str) -> String {
+    match value.to_ascii_lowercase().as_str() {
+        "odd" => "odd".into(),
+        "even" => "even".into(),
+        "mark" => "mark".into(),
+        "space" => "space".into(),
+        _ => "none".into(),
+    }
+}
+
+/// 设备条目副标题里的帧格式，例如 8N1 / 8E1 / 7N2。
+fn framing_label(device: &DeviceRecord) -> String {
+    let bits = device.data_bits.unwrap_or(8);
+    let parity = parity_label(&device.parity).chars().next().unwrap_or('N');
+    let stop = stop_label(device.stop_bits.unwrap_or(1.0));
+    format!("{bits}{parity}{stop}")
 }
 
 fn flow_label(value: &str) -> &'static str {
@@ -2201,21 +2921,79 @@ fn legend_dot(color: u32, label: &'static str) -> gpui::Div {
 
 fn throughput_chart(theme: &Palette, rx: &[u64], tx: &[u64]) -> gpui::Div {
     let count = rx.len().max(tx.len()).max(1);
-    let max = rx.iter().chain(tx.iter()).copied().max().unwrap_or(1).max(1) as f32;
-    let mut plot = div().h(px(72.)).flex().items_end();
-    for index in 0..count {
-        let rx_h = rx.get(index).copied().unwrap_or(0) as f32 / max * 64.0;
-        let tx_h = tx.get(index).copied().unwrap_or(0) as f32 / max * 64.0;
-        plot = plot.child(
+    let max = rx.iter().chain(tx.iter()).copied().max().unwrap_or(0).max(1) as f32;
+    let rx_data = rx.to_vec();
+    let tx_data = tx.to_vec();
+    let rx_color = rgb(theme.rx);
+    let tx_color = rgb(theme.tx);
+    let grid_color = rgba(theme.line);
+    let canvas = gpui::canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let x0 = bounds.origin.x.as_f32();
+            let y0 = bounds.origin.y.as_f32();
+            let width = bounds.size.width.as_f32();
+            let height = bounds.size.height.as_f32();
+            if width <= 0.0 || height <= 0.0 {
+                return;
+            }
+            // 三条水平网格线（0 / 50% / 100%）。
+            for step in 0..=2 {
+                let y = y0 + height * step as f32 / 2.0;
+                let mut path = gpui::PathBuilder::stroke(px(1.));
+                path.move_to(gpui::point(px(x0), px(y)));
+                path.line_to(gpui::point(px(x0 + width), px(y)));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, grid_color);
+                }
+            }
+            let span = (count - 1).max(1) as f32;
+            for (data, color) in [(&rx_data, rx_color), (&tx_data, tx_color)] {
+                if data.is_empty() {
+                    continue;
+                }
+                let point_at = |index: usize, value: u64| {
+                    let ratio = (value as f32 / max).clamp(0.0, 1.0);
+                    let x = if count <= 1 { x0 + width } else { x0 + width * (index as f32 / span) };
+                    let y = y0 + height - height * ratio;
+                    gpui::point(px(x), px(y))
+                };
+                let mut path = gpui::PathBuilder::stroke(px(1.6));
+                for (index, value) in data.iter().enumerate() {
+                    let at = point_at(index, *value);
+                    if index == 0 {
+                        path.move_to(at);
+                    } else {
+                        path.line_to(at);
+                    }
+                }
+                if data.len() == 1 {
+                    // 只有一个采样点时画一小段横线，避免零长度路径不可见。
+                    let at = point_at(0, data[0]);
+                    path.move_to(gpui::point(at.x - px(2.), at.y));
+                    path.line_to(gpui::point(at.x + px(2.), at.y));
+                }
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    );
+    div()
+        .relative()
+        .h(px(72.))
+        .w_full()
+        .child(canvas.size_full())
+        .child(
             div()
-                .flex_1()
-                .h_full()
-                .relative()
-                .child(div().absolute().bottom(px(tx_h)).left(px(0.)).right(px(0.)).h(px(1.)).bg(rgb(theme.tx)))
-                .child(div().absolute().bottom(px(rx_h.max(1.0))).left(px(0.)).right(px(0.)).h(px(2.)).rounded_full().bg(rgb(theme.rx))),
-        );
-    }
-    plot
+                .absolute()
+                .top(px(0.))
+                .right(px(2.))
+                .text_size(px(9.))
+                .line_height(px(12.))
+                .text_color(rgb(theme.t3))
+                .child(format_rate(max as u64)),
+        )
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -2264,9 +3042,9 @@ fn system_icon(glyph: &'static str, size: f32) -> gpui::Div {
         .child(glyph)
 }
 
-fn side_panel(theme: &Palette) -> gpui::Div {
+fn side_panel(theme: &Palette, width: f32) -> gpui::Div {
     div()
-        .w(px(SIDE_PANEL_WIDTH))
+        .w(px(width))
         .flex_none()
         .flex()
         .bg(rgb(theme.bg1))

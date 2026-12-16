@@ -74,6 +74,24 @@ fn cr_overwrites_the_open_line() {
 }
 
 #[test]
+fn blank_lines_from_crlf_are_kept() {
+    let mut text = SerialText::new(ReceiveEncoding::Utf8);
+    let mut lines = text.push(b"A\r\n\r\nB\r\n\r\n");
+    lines.extend(text.flush());
+    let got: Vec<_> = lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(got, ["A", "", "B", ""]);
+}
+
+#[test]
+fn tabs_are_expanded_to_spaces() {
+    let mut text = SerialText::new(ReceiveEncoding::Utf8);
+    let mut lines = text.push(b"VCC1\tset_vol = 1.650V\t\r\n");
+    lines.extend(text.flush());
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].text, "VCC1    set_vol = 1.650V    ");
+}
+
+#[test]
 fn damaged_gb18030_keeps_the_rest_of_the_line() {
     let mut text = SerialText::new(ReceiveEncoding::Auto);
     let gbk = hex("b5da34d5c5c2dfbcadcdbcc6acbbf9b5d8d6b73a20307832313566306330");
@@ -308,6 +326,17 @@ fn one_port_cannot_belong_to_two_sessions() {
     ports.connect("s1", "COM3").unwrap();
     ports.disconnect("s1");
     ports.connect("s2", "COM3").unwrap();
+}
+
+#[test]
+fn reconnecting_a_session_releases_its_previous_port() {
+    let mut ports = PortTable::default();
+    ports.connect("s1", "COM3").unwrap();
+    ports.connect("s1", "COM5").unwrap();
+    assert!(ports.owner("COM3").is_none());
+    assert_eq!(ports.owner("COM5"), Some("s1"));
+    ports.connect("s2", "COM3").unwrap();
+    assert_eq!(ports.owner("COM3"), Some("s2"));
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -80,10 +81,13 @@ struct WorkerProc {
 
 impl WorkerProc {
     fn spawn(path: &std::path::Path) -> io::Result<Self> {
+        // GUI 进程拉起控制台程序时会新开一个 cmd 窗口，必须用 CREATE_NO_WINDOW 隐藏。
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut child = Command::new(path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()?;
         let stdin = child.stdin.take().ok_or_else(|| io::Error::other("没有 stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| io::Error::other("没有 stdout"))?;

@@ -143,11 +143,11 @@ impl SerialText {
                     break;
                 }
                 if next == Some(10) {
-                    self.append_line(&data[start..index], lines);
+                    self.append_line(&data[start..index], lines, true);
                     start = index + step * 2;
                     index += step;
                 } else if next.is_none() {
-                    self.append_line(&data[start..index], lines);
+                    self.append_line(&data[start..index], lines, false);
                     start = index + step;
                 } else {
                     start = index + step;
@@ -159,12 +159,12 @@ impl SerialText {
                 index += step;
                 continue;
             }
-            self.append_line(&data[start..index], lines);
+            self.append_line(&data[start..index], lines, true);
             start = index + step;
             index += step;
         }
         if flush {
-            self.append_line(&data[start..], lines);
+            self.append_line(&data[start..], lines, false);
             self.length = 0;
             self.checked = 0;
             return;
@@ -177,8 +177,12 @@ impl SerialText {
         self.pending[..self.length].copy_from_slice(&data[start..]);
     }
 
-    fn append_line(&self, data: &[u8], lines: &mut Vec<TextLine>) {
+    fn append_line(&self, data: &[u8], lines: &mut Vec<TextLine>, keep_blank: bool) {
         if data.is_empty() {
+            // 连续换行（例如单独的 \r\n）代表一个空行，保留成空文本行。
+            if keep_blank {
+                lines.push(TextLine { text: String::new(), bytes: 0 });
+            }
             return;
         }
         let text = self.decode(data);
@@ -187,6 +191,8 @@ impl SerialText {
                 text,
                 bytes: data.len(),
             });
+        } else if keep_blank {
+            lines.push(TextLine { text: String::new(), bytes: data.len() });
         }
     }
 
@@ -312,6 +318,12 @@ fn escape_byte(byte: u8) -> String {
 fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
+        if ch == '\t' {
+            // GPUI 的文本排版不处理制表符（按零宽渲染，行尾制表符还会触发错误换行，
+            // 把整行文字顶到上一行），这里统一展开成 4 个空格。
+            out.push_str("    ");
+            continue;
+        }
         let code = ch as u32;
         let escape = (code <= 0x08) || (0x0a..=0x1f).contains(&code) || (0x7f..=0x9f).contains(&code);
         if escape {

@@ -17,6 +17,9 @@ impl PortTable {
                 return Err(format!("{path} 已被其他会话占用"));
             }
         }
+        // 同一会话换端口重连时，释放它原来占用的旧端口。
+        self.held
+            .retain(|held_path, owner| owner != session_id || held_path == path);
         self.held.insert(path.to_string(), session_id.to_string());
         Ok(())
     }
