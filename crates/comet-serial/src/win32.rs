@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    CreateFileW, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -16,6 +16,7 @@ use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleO
 use windows::core::PCWSTR;
 
 const READ_WAIT_MS: u32 = 40;
+const WRITE_WAIT_MS: u32 = 2000;
 const ERROR_IO_PENDING: u32 = 997;
 const ERROR_OPERATION_ABORTED: u32 = 995;
 
@@ -112,24 +113,78 @@ pub fn open_path(path: &str, read_write: bool) -> io::Result<HANDLE> {
 }
 
 pub fn write_all(handle: HANDLE, data: &[u8]) -> io::Result<usize> {
-    let mut reader = OverlappedReader::new()?;
-    let mut written = 0u32;
-    unsafe {
-        let result = windows::Win32::Storage::FileSystem::WriteFile(
-            handle,
-            Some(data),
-            Some(&mut written),
-            Some(&mut reader.overlapped),
-        );
-        if let Err(error) = result {
-            if error.code().0 as u32 != ERROR_IO_PENDING {
-                return Err(io::Error::from_raw_os_error(error.code().0 as i32));
+    write_all_with_timeout(handle, data, WRITE_WAIT_MS)
+}
+
+/// 重叠写必须等 IRP 真正结束才能返回：OVERLAPPED 在栈上、事件句柄在本函数里创建，
+/// 在写仍处于 pending 时提前返回，内核完成后会写入已失效的栈内存，导致串口进程崩溃。
+fn write_all_with_timeout(handle: HANDLE, data: &[u8], timeout_ms: u32) -> io::Result<usize> {
+    let event = unsafe { CreateEventW(None, true, false, None) }.map_err(io_err)?;
+    let mut total = 0usize;
+    let mut outcome = Ok(0usize);
+    while total < data.len() {
+        match write_once(handle, &data[total..], event, timeout_ms) {
+            Ok(0) => {
+                outcome = Err(io::Error::new(io::ErrorKind::TimedOut, "发送超时"));
+                break;
             }
-            GetOverlappedResult(handle, &reader.overlapped, &mut written, true)
-                .map_err(|error| io::Error::from_raw_os_error(error.code().0 as i32))?;
+            Ok(count) => {
+                total += count;
+                outcome = Ok(total);
+            }
+            Err(error) => {
+                outcome = Err(error);
+                break;
+            }
         }
     }
-    Ok(written as usize)
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    outcome
+}
+
+fn write_once(handle: HANDLE, data: &[u8], event: HANDLE, timeout_ms: u32) -> io::Result<usize> {
+    if unsafe { ResetEvent(event) }.is_err() {
+        return Err(io::Error::other("ResetEvent 失败"));
+    }
+    let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+    overlapped.hEvent = event;
+    let mut written = 0u32;
+    unsafe {
+        match WriteFile(handle, Some(data), Some(&mut written), Some(&mut overlapped)) {
+            Ok(()) => return Ok(written as usize),
+            Err(error) if win32_code(&error) == ERROR_IO_PENDING => {}
+            Err(error) => return Err(io_err(error)),
+        }
+        let wait = WaitForSingleObject(event, timeout_ms);
+        if wait == WAIT_OBJECT_0 {
+            let mut done = 0u32;
+            return match GetOverlappedResult(handle, &overlapped, &mut done, false) {
+                Ok(()) => Ok(done as usize),
+                Err(error) => Err(io_err(error)),
+            };
+        }
+        // 超时或等待失败：取消这次写，并且必须等 IRP 结束后再返回，避免 OVERLAPPED 被提前释放。
+        let _ = CancelIoEx(handle, Some(&overlapped));
+        let mut done = 0u32;
+        let _ = GetOverlappedResult(handle, &overlapped, &mut done, true);
+        if wait == WAIT_TIMEOUT {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "发送超时"))
+        } else {
+            Err(io::Error::other(format!("WaitForSingleObject {wait:?}")))
+        }
+    }
+}
+
+/// windows-rs 返回的是 HRESULT（Win32 错误码会被包装成 0x8007xxxx），需要还原成 Win32 错误码。
+fn win32_code(error: &windows::core::Error) -> u32 {
+    let hr = error.code().0 as u32;
+    if hr & 0xFFFF_0000 == 0x8007_0000 {
+        hr & 0xFFFF
+    } else {
+        hr
+    }
 }
 
 fn wide_path(path: &str) -> Vec<u16> {
@@ -138,7 +193,7 @@ fn wide_path(path: &str) -> Vec<u16> {
 }
 
 fn io_err(error: windows::core::Error) -> io::Error {
-    io::Error::from_raw_os_error(error.code().0 as i32)
+    io::Error::from_raw_os_error(win32_code(&error) as i32)
 }
 
 pub fn is_pipe(path: &str) -> bool {
@@ -307,6 +362,102 @@ mod tests {
         let got = reader.read(client, &mut buf).expect("read");
         unsafe { let _ = CloseHandle(client); }
         assert_eq!(&buf[..got], payload.as_slice());
+    }
+
+    #[test]
+    fn overlapped_write_waits_for_pending_completion() {
+        let name = format!(r"\\.\pipe\comet-write-{}", std::process::id());
+        let wide = wide_path(&name);
+        let server = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(3),
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                65536,
+                65536,
+                0,
+                None,
+            )
+        };
+        assert!(!server.is_invalid(), "pipe");
+        let raw = server.0 as usize;
+        let payload = vec![b'x'; 200_000];
+        let expected = payload.len();
+        let reader = std::thread::spawn(move || {
+            let server = HANDLE(raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = ConnectNamedPipe(server, None);
+            }
+            // 延迟读取，保证客户端第一次 WriteFile 处于 pending 状态。
+            std::thread::sleep(Duration::from_millis(200));
+            let mut got = Vec::new();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while got.len() < expected && std::time::Instant::now() < deadline {
+                let mut buf = [0u8; 4096];
+                let mut count = 0u32;
+                let r = unsafe { ReadFile(server, Some(&mut buf), Some(&mut count), None) };
+                if r.is_err() || count == 0 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+                got.extend_from_slice(&buf[..count as usize]);
+            }
+            unsafe {
+                let _ = CloseHandle(server);
+            }
+            got
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let client = open_path(&name, true).expect("client");
+        let written = write_all(client, &payload).expect("write");
+        assert_eq!(written, payload.len());
+        let got = reader.join().unwrap();
+        unsafe {
+            let _ = CloseHandle(client);
+        }
+        assert_eq!(got.len(), payload.len());
+        assert!(got.iter().all(|&b| b == b'x'));
+    }
+
+    #[test]
+    fn overlapped_write_times_out_and_cancels() {
+        let name = format!(r"\\.\pipe\comet-write-timeout-{}", std::process::id());
+        let wide = wide_path(&name);
+        let server = unsafe {
+            CreateNamedPipeW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(3),
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            )
+        };
+        assert!(!server.is_invalid(), "pipe");
+        let raw = server.0 as usize;
+        let reader = std::thread::spawn(move || {
+            let server = HANDLE(raw as *mut std::ffi::c_void);
+            unsafe {
+                let _ = ConnectNamedPipe(server, None);
+            }
+            // 不读取：写端 buffer 写满后挂起，只能靠超时取消。
+            std::thread::sleep(Duration::from_millis(1200));
+            unsafe {
+                let _ = CloseHandle(server);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let client = open_path(&name, true).expect("client");
+        let payload = vec![b'y'; 200_000];
+        let error = write_all_with_timeout(client, &payload, 150).expect_err("应该超时");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "{error}");
+        unsafe {
+            let _ = CloseHandle(client);
+        }
+        reader.join().unwrap();
     }
 
     fn sample_payload() -> Vec<u8> {

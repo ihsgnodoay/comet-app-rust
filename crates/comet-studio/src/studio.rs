@@ -1,5 +1,7 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use comet_core::{
@@ -10,10 +12,10 @@ use comet_core::{
 use comet_serial::{serial_ports, Modem, Reply, SerialHost};
 use gpui::{
     deferred, div, list, prelude::*, px, rgb, rgba, ClipboardItem,
-    Context, Entity, ListAlignment, ListState, MouseButton, ScrollHandle, SharedString, Window,
+    Context, Entity, FocusHandle, ListAlignment, ListState, MouseButton, ScrollHandle, SharedString, Window,
     WindowControlArea,
 };
-use gpui_ce_elements::editable_text::{text_input, EditableTextState, StringStorage, TextChanged};
+use gpui_ce_elements::editable_text::{text_area, text_input, EditableTextState, StringStorage, TextChanged};
 
 use crate::theme::{self, Palette};
 
@@ -132,6 +134,15 @@ pub struct Studio {
     device_name: Entity<EditableTextState>,
     search: Entity<EditableTextState>,
     toast: String,
+    // 上一次轮询看到的提示内容与出现时间，用于提示 2 秒后自动关闭。
+    toast_seen: String,
+    toast_at: Instant,
+    // 日志文本选区（鼠标拖选日志行，Ctrl+C 复制）。
+    log_sel: Option<LogSelection>,
+    // 每个窗格日志区的焦点句柄：点击日志行时聚焦，用于接收 Ctrl+C。
+    log_focus: HashMap<u64, FocusHandle>,
+    // 每行日志正文的排版结果与正文左上角窗口坐标（按 LogLine.id 索引），用于把鼠标坐标换算成字符偏移。
+    log_text_layouts: Rc<RefCell<HashMap<u64, LogRowLayout>>>,
     busy: bool,
     frame: Option<Frame>,
     modem: Modem,
@@ -156,6 +167,52 @@ enum Picker {
     Font,
 }
 
+/// 日志文本中的位置：某一行日志（按 LogLine.id 标识）正文里的 UTF-8 字节偏移。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TextPoint {
+    line_id: u64,
+    byte: usize,
+}
+
+/// 日志区的文本选区：记录窗格、会话以及起止位置（字符级，可跨行、可只选一行的一部分）。
+#[derive(Clone, Debug)]
+struct LogSelection {
+    pane: u64,
+    session: String,
+    anchor: TextPoint,
+    head: TextPoint,
+}
+
+impl LogSelection {
+    /// 返回按 (行, 偏移) 排好序的起止点。
+    fn ordered(&self) -> (TextPoint, TextPoint) {
+        let a = self.anchor;
+        let b = self.head;
+        if a.line_id < b.line_id || (a.line_id == b.line_id && a.byte <= b.byte) {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+}
+
+/// 把字节偏移夹到文本范围内并对齐到字符边界。
+fn clamp_byte(text: &str, mut byte: usize) -> usize {
+    byte = byte.min(text.len());
+    while byte > 0 && !text.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    byte
+}
+
+/// 某一行正文自己排版的文本布局：独立于界面元素缓存，任何时刻都能安全地做坐标命中测试。
+struct LogRowLayout {
+    shaped: gpui::ShapedText,
+    /// 正文左上角在窗口坐标中的位置。
+    origin: gpui::Point<gpui::Pixels>,
+    line_height: gpui::Pixels,
+}
+
 impl Studio {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let path = settings_path();
@@ -167,9 +224,18 @@ impl Studio {
         let mut sends = HashMap::new();
         sends.insert(1, send.clone());
         let subs = vec![
-            cx.subscribe(&device_name, |_, _, _: &TextChanged, cx| cx.notify()),
-            cx.subscribe(&search, |_, _, _: &TextChanged, cx| cx.notify()),
-            cx.subscribe(&send, |_, _, _: &TextChanged, cx| cx.notify()),
+            cx.subscribe(&device_name, |studio, _, _: &TextChanged, cx| {
+                studio.log_sel = None;
+                cx.notify();
+            }),
+            cx.subscribe(&search, |studio, _, _: &TextChanged, cx| {
+                studio.log_sel = None;
+                cx.notify();
+            }),
+            cx.subscribe(&send, |studio, _, _: &TextChanged, cx| {
+                studio.log_sel = None;
+                cx.notify();
+            }),
         ];
         let mut panes = HashMap::new();
         panes.insert(1, PaneUi {
@@ -218,6 +284,11 @@ impl Studio {
             device_name,
             search,
             toast: String::new(),
+            toast_seen: String::new(),
+            toast_at: Instant::now(),
+            log_sel: None,
+            log_focus: HashMap::new(),
+            log_text_layouts: Rc::new(RefCell::new(HashMap::new())),
             busy: false,
             frame: None,
             modem: Modem { dtr: true, rts: false, dsr: false, cts: false, dcd: false },
@@ -253,6 +324,15 @@ impl Studio {
 
     fn poll(&mut self) -> bool {
         let mut dirty = false;
+        // 提示信息：内容变化时重新计时，2 秒后自动关闭。
+        if self.toast != self.toast_seen {
+            self.toast_seen = self.toast.clone();
+            self.toast_at = Instant::now();
+        } else if !self.toast.is_empty() && self.toast_at.elapsed() >= Duration::from_secs(2) {
+            self.toast.clear();
+            self.toast_seen.clear();
+            dirty = true;
+        }
         while let Ok(message) = self.inbox.try_recv() {
             dirty = true;
             match message {
@@ -693,6 +773,7 @@ impl Studio {
             return;
         }
         self.draft = false;
+        self.log_sel = None;
         self.sel_device = self.bindings.get(session).cloned();
         if let Some(device) = self.sel_device
             .clone()
@@ -982,6 +1063,7 @@ impl Render for Studio {
             .id(1001).on_mouse_down(MouseButton::Left, cx.listener(|studio, _, _, cx| {
                 studio.menu = None;
                 studio.picker = None;
+                studio.log_sel = None;
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|studio, event: &gpui::MouseMoveEvent, _, cx| {
@@ -1022,15 +1104,6 @@ impl Render for Studio {
                         row.child(self.inspector(theme, cx).ml(px(PANEL_GAP)))
                     }),
             )
-            // 状态提示固定悬浮在窗口右下角，不再挤占主区域顶部。
-            .when(!self.toast.is_empty(), |root| {
-                root.child(deferred(
-                    self.toast_bar(theme, cx)
-                        .absolute()
-                        .bottom(px(12.))
-                        .right(px(12.)),
-                ))
-            })
             .children(self.menu.as_ref().map(|(x, y, session)| self.context_menu(theme, *x, *y, session.clone(), cx)))
     }
 }
@@ -1684,7 +1757,7 @@ impl Studio {
     }
 
     fn main_column(&mut self, theme: &Palette, multi: bool, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let mut column = div().flex_1().flex().flex_col().min_w(px(0.)).gap(px(PANEL_GAP));
+        let mut column = div().flex_1().flex().flex_col().min_w(px(0.)).min_h(px(0.)).gap(px(PANEL_GAP));
         if self.draft {
             if self.side_settings {
                 column = column.child(self.settings_away(theme, cx));
@@ -1694,7 +1767,7 @@ impl Studio {
         } else if multi {
             column = column.child(self.render_node(&self.layout.clone(), theme, window, cx).flex_1());
         } else {
-            // 单窗格：菜单标签已移到标题栏与会话标签并排，打印框只保留右上角操作按钮和日志。
+            // 单窗格：菜单标签已移到标题栏与会话标签并排，打印框只保留日志，操作按钮放在卡片右下角。
             let card = div()
                 .flex_1()
                 .min_h(px(0.))
@@ -1705,14 +1778,31 @@ impl Studio {
                 .border_color(rgba(theme.line))
                 .rounded(px(10.))
                 .overflow_hidden()
-                .child(self.card_actions(theme, cx))
-                .child(self.log_or_hex(theme, self.focused, cx).flex_1());
+                .child(self.log_or_hex(theme, self.focused, cx).flex_1())
+                .child(self.card_actions(theme, cx));
             column = column.child(card);
             if !self.send_hidden {
                 column = column.child(self.sendbar(theme, self.focused, cx));
             }
         }
-        column
+        // 主区域外层容器：状态提示悬浮在主区域右下角（不覆盖右侧检查器）。
+        let mut wrap = div()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .relative()
+            .flex()
+            .flex_col()
+            .child(column);
+        if !self.toast.is_empty() {
+            wrap = wrap.child(deferred(
+                self.toast_bar(theme, cx)
+                    .absolute()
+                    .bottom(px(12.))
+                    .right(px(12.)),
+            ));
+        }
+        wrap
     }
 
     fn settings_away(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
@@ -2151,7 +2241,8 @@ impl Studio {
 
     fn action_buttons(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         let pane = self.focused;
-        let mut actions = div().flex().flex_none().items_center().gap(px(6.));
+        // 与标题栏右侧按钮组一致：按钮 32px、间距 4px。
+        let mut actions = div().flex().flex_none().items_center().gap(px(4.));
         actions = actions.child(self.action_button(SharedString::from(format!("copy-{pane}")), theme, ActionIcon::Copy, "复制日志", cx.listener(|studio, _, _, cx| { studio.copy_log(cx); })));
         actions = actions.child(self.action_button(SharedString::from(format!("export-{pane}")), theme, ActionIcon::Export, "导出日志", cx.listener(|studio, _, _, cx| { studio.export_log(cx); })));
         actions = actions.child(self.action_button(SharedString::from(format!("clear-{pane}")), theme, ActionIcon::Clear, "清空日志", cx.listener(|studio, _, _, cx| {
@@ -2177,17 +2268,19 @@ impl Studio {
         actions
     }
 
-    /// 打印框顶部右侧的操作按钮行：标签已移到标题栏，卡片内只保留操作图标。
+    /// 打印框右下角的操作按钮行：标签已移到标题栏，卡片内只保留操作图标。
     fn card_actions(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex()
             .flex_none()
             .items_center()
             .justify_end()
-            .px(px(8.))
-            // 30px 按钮 + 5px 上 / 6px 下边距，与顶部标题栏按钮的视觉中心对齐。
-            .pt(px(5.))
-            .pb(px(6.))
+            // 与标题栏右侧按钮右对齐：卡片右边只保留 1px 描边，不再额外留白。
+            .pl(px(8.))
+            .pr(px(0.))
+            // 放在卡片底部：按钮 32px + 上 4px / 下 8px 边距。
+            .pt(px(4.))
+            .pb(px(8.))
             .child(self.action_buttons(theme, cx))
     }
 
@@ -2221,7 +2314,8 @@ impl Studio {
         let tip_name = SharedString::from(tip);
         div()
             .id(id)
-            .size(px(30.))
+            // 与标题栏按钮同尺寸（TITLE_CONTROL_SIZE = 32px）。
+            .size(px(TITLE_CONTROL_SIZE))
             .rounded(px(8.))
             .flex()
             .items_center()
@@ -2237,7 +2331,7 @@ impl Studio {
             .on_click(handler)
     }
 
-    fn log_or_hex(&mut self, theme: &Palette, pane: u64, _cx: &mut Context<Self>) -> gpui::Div {
+    fn log_or_hex(&mut self, theme: &Palette, pane: u64, cx: &mut Context<Self>) -> gpui::Div {
         let ui = self.panes.get(&pane).cloned_filters();
         let session = self.layout.session_of(pane).flatten();
         // 日志区不再单独画卡片：由外层（单窗格主卡片 / 多窗格 pane 卡片）统一提供背景、描边和圆角，
@@ -2282,8 +2376,8 @@ impl Studio {
         let show_ts = ui.show_ts;
         let font = theme::font_family(&self.settings.font);
         let size = self.settings.font_size as f32;
-        // 行高 = 字号 × 1.75；自动换行后的每一行沿用同一行高，保证多行文本间距一致。
-        let row_height = size * 1.75;
+        // 行高 = 字号 × 1.5；自动换行后的每一行沿用同一行高，保证多行文本间距一致。
+        let row_height = size * 1.5;
         let rx_color = theme.rx;
         let tx_color = theme.tx;
         let warn_color = theme.warn;
@@ -2291,12 +2385,40 @@ impl Studio {
         let sys_color = theme.sys;
         let time_color = theme.t3;
         let log_color = theme.log;
+        let sel_bg = gpui::rgb_to_hsla(rgba((theme.acc << 8) | 0x44));
+        // 当前窗格、当前会话的选区起止点（字符级，可只选中一行的一部分）。
+        let sel_points = self.log_sel.as_ref().and_then(|sel| {
+            if sel.pane != pane || Some(sel.session.as_str()) != session.as_deref() {
+                return None;
+            }
+            Some(sel.ordered())
+        });
+        let layouts_map = self.log_text_layouts.clone();
+        let entity = cx.entity();
+        let pane_session = session.clone();
+        let log_focus = self.log_focus.entry(pane).or_insert_with(|| cx.focus_handle()).clone();
+        let focus_track = log_focus.clone();
+        let key_handler = cx.listener(|studio, event: &gpui::KeyDownEvent, _, cx| {
+            let keys = &event.keystroke;
+            if keys.key.eq_ignore_ascii_case("c")
+                && keys.modifiers.control
+                && !keys.modifiers.alt
+                && !keys.modifiers.shift
+            {
+                if studio.copy_log_selection(cx) {
+                    cx.stop_propagation();
+                }
+            }
+        });
         card.font_family(font)
             .text_size(px(size))
             .child(
                 div()
+                    .id(("log-area", pane as usize))
+                    .track_focus(&focus_track)
                     .flex_1()
                     .min_h(px(0.))
+                    .on_key_down(key_handler)
                     .child(
                         list(state, move |index, window, _| {
                     let widest_label = LogDir::Warn.label();
@@ -2305,6 +2427,7 @@ impl Studio {
                         .shape_line(widest_label.into(), px(size), &[run])
                         .width.ceil();
                     let line = &shown[index];
+                    let line_id = line.id;
                     let color = match line.dir {
                         LogDir::Rx => rx_color,
                         LogDir::Tx => tx_color,
@@ -2314,7 +2437,69 @@ impl Studio {
                     };
                     // 去掉行首尾空白保证正文从同一列开始；超长行按可用宽度自动换行。
                     let message = line.text.trim().to_string();
-                    div()
+                    let msg_len = message.len();
+                    // [ERROR] / [ERR] 开头的打印行：
+                    // - RX/TX 等打印行整行（时间戳、方向标签、正文）都用错误红色；
+                    // - SYS 行只把开头的 [ERROR]/[ERR] 字头标红，其余保持 SYS 颜色。
+                    let err_prefix = if message.starts_with("[ERROR]") {
+                        Some("[ERROR]".len())
+                    } else if message.starts_with("[ERR]") {
+                        Some("[ERR]".len())
+                    } else {
+                        None
+                    };
+                    let row_err = err_prefix.is_some() && line.dir != LogDir::Sys;
+                    let row_color = if row_err { err_color } else { color };
+                    let ts_color = if row_err { err_color } else { time_color };
+                    let body_color = if row_err { err_color } else { log_color };
+                    // 该行被选中的字节范围（只高亮选中的字符）。
+                    let row_sel = sel_points.and_then(|(lo, hi)| {
+                        if line_id < lo.line_id || line_id > hi.line_id {
+                            return None;
+                        }
+                        let start = if line_id == lo.line_id { lo.byte } else { 0 };
+                        let end = if line_id == hi.line_id { hi.byte } else { msg_len };
+                        let start = clamp_byte(&message, start);
+                        let end = clamp_byte(&message, end);
+                        (start < end).then_some(start..end)
+                    });
+                    let mut highlights: Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> = Vec::new();
+                    if line.dir == LogDir::Sys {
+                        if let Some(len) = err_prefix {
+                            let end = clamp_byte(&message, len);
+                            highlights.push((
+                                0..end,
+                                gpui::HighlightStyle {
+                                    color: Some(gpui::rgb_to_hsla(rgb(err_color))),
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                    }
+                    if let Some(range) = row_sel {
+                        highlights.push((
+                            range,
+                            gpui::HighlightStyle {
+                                background_color: Some(sel_bg),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    let mut text_el = gpui::StyledText::new(message.clone());
+                    if !highlights.is_empty() {
+                        text_el = text_el.with_highlights(highlights);
+                    }
+                    // 记录正文排版布局，鼠标按下/拖动时用来把坐标换算成字符偏移。
+                    // 这里自己用 text_system 排版一份并记住正文区域，不复用 StyledText 内部的排版缓存：
+                    // 后者会随界面帧复用/失效，拖选时可能处于“未测量”状态。
+                    let layouts_paint = layouts_map.clone();
+                    let paint_msg = message.clone();
+                    let ent_down = entity.clone();
+                    let ent_move = entity.clone();
+                    let sess_down = pane_session.clone();
+                    let sess_move = pane_session.clone();
+                    let focus_down = log_focus.clone();
+                    let mut row = div()
                         .w_full()
                         .min_h(px(row_height))
                         .line_height(px(row_height))
@@ -2322,21 +2507,162 @@ impl Studio {
                         .items_start()
                         .gap(px(8.))
                         .px(px(12.))
-                        .when(show_ts, |row| row.child(div().flex_none().text_color(rgb(time_color)).child(line.ts.clone())))
-                        .child(div().flex_none().w(dir_width).text_color(rgb(color)).child(line.dir.label()))
+                        .cursor_text()
+                        .when(show_ts, |row| row.child(div().flex_none().text_color(rgb(ts_color)).child(line.ts.clone())))
+                        .child(div().flex_none().w(dir_width).text_color(rgb(row_color)).child(line.dir.label()))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
+                                .relative()
                                 .whitespace(gpui::WhiteSpace::Normal)
-                                .text_color(rgb(log_color))
-                                .child(message),
-                        )
-                        .into_any_element()
+                                .text_color(rgb(body_color))
+                                .child(text_el)
+                                .child(
+                                    gpui::canvas(
+                                        move |bounds, window, _cx| {
+                                            let style = window.text_style();
+                                            let run = style.to_run(paint_msg.len());
+                                            if let Ok(shaped) = window.text_system().shape_text(
+                                                paint_msg.clone(),
+                                                px(size),
+                                                &[run],
+                                                Some(bounds.size.width),
+                                                None,
+                                            ) {
+                                                layouts_paint.borrow_mut().insert(
+                                                    line_id,
+                                                    LogRowLayout {
+                                                        shaped,
+                                                        origin: bounds.origin,
+                                                        line_height: px(row_height),
+                                                    },
+                                                );
+                                            }
+                                        },
+                                        |_bounds, _state, _window, _cx| {},
+                                    )
+                                    .absolute()
+                                    .top(px(0.))
+                                    .left(px(0.))
+                                    .size_full(),
+                                ),
+                        );
+                    // 鼠标按下：把光标放到点击的字符位置（单击不选中整行），并把键盘焦点交给日志区。
+                    row = row.on_mouse_down(MouseButton::Left, move |event: &gpui::MouseDownEvent, window, cx: &mut gpui::App| {
+                        window.focus(&focus_down, cx);
+                        let pos = event.position;
+                        let sess = sess_down.clone();
+                        ent_down.update(cx, |studio, cx| {
+                            if let Some(point) = studio.hit_log_point(line_id, pos) {
+                                studio.begin_log_selection(pane, sess, point);
+                                studio.menu = None;
+                                studio.picker = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        });
+                    });
+                    // 按住左键拖动：按鼠标所在字符位置扩展选区（可跨行、可只选一行的一部分）。
+                    row = row.on_mouse_move(move |event: &gpui::MouseMoveEvent, _window, cx: &mut gpui::App| {
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            return;
+                        }
+                        let pos = event.position;
+                        let sess = sess_move.clone();
+                        ent_move.update(cx, |studio, cx| {
+                            if let Some(point) = studio.hit_log_point(line_id, pos) {
+                                if studio.extend_log_selection(pane, sess.as_deref(), point) {
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    });
+                    row.into_any_element()
                         })
                         .size_full(),
                     ),
             )
+    }
+
+    /// 把鼠标位置换算成某一行正文里的字符位置。
+    fn hit_log_point(&self, line_id: u64, pos: gpui::Point<gpui::Pixels>) -> Option<TextPoint> {
+        let layouts = self.log_text_layouts.borrow();
+        let row = layouts.get(&line_id)?;
+        let local = pos - row.origin;
+        let byte = match row.shaped.closest_byte_index_for_pixel_point(local, row.line_height) {
+            Ok(index) | Err(index) => index,
+        };
+        Some(TextPoint {
+            line_id,
+            byte: clamp_byte(&row.shaped.text, byte),
+        })
+    }
+
+    /// 日志被按下：把选区起点放到点击的字符位置（单击只放置光标，不选中整行）。
+    fn begin_log_selection(&mut self, pane: u64, session: Option<String>, point: TextPoint) {
+        let Some(session) = session else {
+            self.log_sel = None;
+            return;
+        };
+        self.log_sel = Some(LogSelection { pane, session, anchor: point, head: point });
+    }
+
+    /// 拖选经过某个字符位置：把选区终点移到该位置，返回是否有变化。
+    fn extend_log_selection(&mut self, pane: u64, session: Option<&str>, point: TextPoint) -> bool {
+        let Some(session) = session else { return false };
+        let Some(sel) = self.log_sel.as_mut() else { return false };
+        if sel.pane != pane || sel.session != session || sel.head == point {
+            return false;
+        }
+        sel.head = point;
+        true
+    }
+
+    /// 把当前日志选区复制到剪贴板（只复制选中的字符）；没有可复制内容时返回 false。
+    fn copy_log_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(sel) = self.log_sel.clone() else { return false };
+        let Some(session) = self.layout.session_of(sel.pane).flatten() else {
+            self.log_sel = None;
+            return false;
+        };
+        if session != sel.session {
+            self.log_sel = None;
+            return false;
+        }
+        let ui = self.panes.get(&sel.pane).cloned_filters();
+        let lines = self.sessions.visible_lines(&session);
+        let shown: Vec<LogLine> = lines.into_iter().filter(|line| filter_on(&ui.filters, line.dir)).collect();
+        let (lo, hi) = sel.ordered();
+        let picked: Vec<&LogLine> = shown
+            .iter()
+            .filter(|line| line.id >= lo.line_id && line.id <= hi.line_id)
+            .collect();
+        if picked.is_empty() {
+            return false;
+        }
+        let parts: Vec<&str> = picked
+            .iter()
+            .map(|line| {
+                let message = line.text.trim();
+                let start = if line.id == lo.line_id { clamp_byte(message, lo.byte) } else { 0 };
+                let end = if line.id == hi.line_id { clamp_byte(message, hi.byte) } else { message.len() };
+                if start < end {
+                    &message[start..end]
+                } else {
+                    ""
+                }
+            })
+            .collect();
+        let text = parts.join("\n");
+        if text.is_empty() {
+            return false;
+        }
+        let rows = parts.len();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.toast = if rows > 1 { format!("已复制 {rows} 行") } else { "已复制".to_string() };
+        cx.notify();
+        true
     }
 
     fn hex_view(&self, theme: &Palette, session: Option<&str>) -> gpui::Stateful<gpui::Div> {
@@ -2385,24 +2711,43 @@ impl Studio {
         }
         bar = bar.child(quick);
         if let Some(send) = send {
+            // 输入框默认 56px（2 行）；内容超过 2 行时按行数自动增高，最多 160px（7 行），再多则在框内滚动。
+            let line_count = send.read(cx).as_str().split('\n').count().max(1);
+            let input_height = (56. + (line_count.saturating_sub(2)) as f32 * 20.).min(160.);
+            // 多行输入：Enter 换行，Ctrl+Enter 发送。
+            let send_keys = cx.listener(move |studio, event: &gpui::KeyDownEvent, _, cx| {
+                let keys = &event.keystroke;
+                if keys.key.eq_ignore_ascii_case("enter")
+                    && keys.modifiers.control
+                    && !keys.modifiers.alt
+                    && !keys.modifiers.shift
+                {
+                    studio.focused = pane;
+                    studio.send_focused(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            });
             bar = bar.child(
-                text_input(("send", pane as usize))
-                    .state(send.downgrade())
-                    .placeholder("输入要发送的内容，支持中文")
-                    .placeholder_color(rgb(theme.t3))
-                    .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
-                    .w_full()
-                    .h(px(56.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(rgb(theme.bg0))
-                    .border_1()
-                    .border_color(rgba(theme.line2))
-                    .font_family("Microsoft YaHei")
-                    .line_height(px(20.))
-                    .whitespace(gpui::WhiteSpace::Nowrap)
-                    .overflow_hidden(),
+                div().w_full().on_key_down(send_keys).child(
+                    text_area(("send", pane as usize))
+                        .state(send.downgrade())
+                        .placeholder("输入要发送的内容，支持中文（Enter 换行，Ctrl+Enter 发送）")
+                        .placeholder_color(rgb(theme.t3))
+                        .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                        .w_full()
+                        .h(px(input_height))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .rounded(px(8.))
+                        .bg(rgb(theme.bg0))
+                        .border_1()
+                        .border_color(rgba(theme.line2))
+                        .font_family("Microsoft YaHei")
+                        .line_height(px(20.))
+                        .whitespace(gpui::WhiteSpace::Normal)
+                        .overflow_y_scroll(),
+                ),
             );
         }
         let opts = self.settings.send_opts.clone();
@@ -2497,8 +2842,8 @@ impl Studio {
                             })),
                     ),
             )
-            .child(self.card_actions(theme, cx))
             .child(self.log_or_hex(theme, id, cx).flex_1())
+            .child(self.card_actions(theme, cx))
             .child(self.sendbar(theme, id, cx))
     }
 
