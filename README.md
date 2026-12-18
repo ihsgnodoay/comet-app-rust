@@ -1,7 +1,53 @@
 # Comet 串口工作台
 
-Windows 桌面串口控制台，界面用 GPUI 绘制，串口放在可单独结束的子进程里。
+**面向嵌入式开发与硬件调试的 Windows 串口控制台。**
 
-在仓库根目录执行 `cargo build --release --workspace --bins`。产物是 `target/release/comet-studio.exe` 和旁边的 `target/release/comet-serial-worker.exe`。两个文件要放在同一目录，双击 `comet-studio.exe` 打开。
+从设备连接、命令发送到实时日志和协议观察，Comet 把常用串口调试流程收进一个清晰的工作台。应用使用 Rust 和 GPUI 构建，串口读写由独立的 worker 进程处理。
 
-已打包的一份在 `release/gpui/`。
+## 界面一览
+
+![Comet 工作台总览，展示设备列表、快捷指令、收发控制和统计面板](docs/screenshots/comet-overview.png)
+
+![Comet 串口连接设置，展示端口和串口参数配置](docs/screenshots/comet-connection-settings.png)
+
+> 截图为界面示例状态。COM3、设备名称和会话均为示例数据；连接时请刷新并选择本机实际枚举到的串口。
+
+## 主要功能
+
+- **设备与会话管理**：保存常用串口配置，快速切换会话；支持多会话标签和分屏查看。
+- **完整串口配置**：选择端口、波特率、数据位、停止位、校验位、流控和接收编码，并控制 DTR/RTS。
+- **高效命令发送**：使用快捷指令或输入自定义内容；支持 HEX、CRLF、定时发送和本地回显。多行输入可用 `Enter` 换行、`Ctrl+Enter` 发送。
+- **清晰的收发日志**：切换文本或 HEX 显示，按 RX、TX、SYS 筛选，启用时间戳和自动滚动；支持选择复制、清空和导出日志。
+- **协议与运行状态**：自动识别内置的 F200 定长帧并展示解析/校验结果；侧栏提供收发字节数、实时速率、运行时长和端口信息。
+- **可调整的工作区**：提供多种主题与字体设置，按调试习惯整理界面。
+- **隔离串口 I/O**：串口操作运行在独立的 `comet-serial-worker` 进程中，与主界面分开管理。
+
+## 快速上手
+
+1. 将开发板或 USB 转串口设备连接到电脑。
+2. 在左下角点击 **刷新端口**，再点 **新建会话**。
+3. 选择检测到的端口，设置波特率等参数，然后点击 **连接端口**。连接成功后，会话会保存到左侧设备列表。
+4. 在发送框输入命令，或点击快捷指令将命令填入输入框；确认 HEX、CRLF 等选项后点击 **发送**。
+5. 在日志区查看响应。需要时切换文本/HEX、筛选 RX/TX/SYS，或导出日志供后续分析。
+
+再次使用时，点击已保存的设备即可切换会话；双击设备可打开连接设置。
+
+## 下载与运行
+
+[查看 GitHub Releases](https://github.com/ihsgnodoay/comet-app-rust/releases)。当前仓库尚未发布可直接下载的预编译版本，可从源码构建运行。
+
+### 从源码构建（Windows）
+
+安装 Rust 工具链后，在仓库根目录执行：
+
+```powershell
+cargo build --release --workspace --bins
+```
+
+运行：
+
+```powershell
+.\target\release\comet-studio.exe
+```
+
+请确保 `comet-studio.exe` 和同目录生成的 `comet-serial-worker.exe` 放在一起；串口 worker 需要与主程序位于同一目录。
