@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use comet_core::{
     normalize_hex, Axis, DeviceRecord, Filters, Frame, FrameParser, Layout, LogDir,
     LogLine, ParseEvent, PortTable, ReceiveEncoding, SerialConfig, SessionStore,
-    Settings, SettingsStore, SplitDirection,
+    Settings, SettingsStore, SplitDirection, VISIBLE_LINE_CAP,
 };
 use comet_serial::{serial_ports, Modem, Reply, SerialHost};
 use gpui::{
@@ -211,6 +211,13 @@ struct LogRowLayout {
     /// 正文左上角在窗口坐标中的位置。
     origin: gpui::Point<gpui::Pixels>,
     line_height: gpui::Pixels,
+}
+
+fn cache_log_layout<T>(layouts: &mut HashMap<u64, T>, line_id: u64, layout: T) {
+    if !layouts.contains_key(&line_id) && layouts.len() >= VISIBLE_LINE_CAP {
+        layouts.clear();
+    }
+    layouts.insert(line_id, layout);
 }
 
 impl Studio {
@@ -2531,7 +2538,9 @@ impl Studio {
                                                 Some(bounds.size.width),
                                                 None,
                                             ) {
-                                                layouts_paint.borrow_mut().insert(
+                                                let mut layouts = layouts_paint.borrow_mut();
+                                                cache_log_layout(
+                                                    &mut layouts,
                                                     line_id,
                                                     LogRowLayout {
                                                         shaped,
@@ -3745,6 +3754,28 @@ fn hue_color(hue: u32) -> u32 {
 fn settings_path() -> PathBuf {
     let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
     base.join("comet-serial-studio").join("settings.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cache_log_layout, VISIBLE_LINE_CAP};
+    use std::collections::HashMap;
+
+    #[test]
+    fn log_layout_cache_stays_bounded() {
+        let mut layouts = HashMap::new();
+        let mut unbounded_layouts = HashMap::new();
+        let total_lines = VISIBLE_LINE_CAP * 10;
+        for line_id in 0..total_lines {
+            unbounded_layouts.insert(line_id as u64, line_id);
+            cache_log_layout(&mut layouts, line_id as u64, line_id);
+            assert!(layouts.len() <= VISIBLE_LINE_CAP);
+        }
+        let newest_id = (total_lines - 1) as u64;
+        assert_eq!(unbounded_layouts.len(), total_lines);
+        assert_eq!(layouts.len(), VISIBLE_LINE_CAP);
+        assert_eq!(layouts.get(&newest_id), Some(&(total_lines - 1)));
+    }
 }
 
 fn worker_path() -> PathBuf {

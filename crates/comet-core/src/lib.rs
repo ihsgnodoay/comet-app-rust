@@ -10,7 +10,7 @@ mod text;
 pub use frame::{build_frame, crc8, Frame, FrameParser, ParseEvent};
 pub use layout::{Axis, Layout, SplitDirection};
 pub use ports::PortTable;
-pub use session::{HexRow, LogDir, LogLine, SessionStats, SessionStore};
+pub use session::{HexRow, LogDir, LogLine, SessionStats, SessionStore, VISIBLE_LINE_CAP};
 pub use settings::{
     normalize_hex, DeviceRecord, Filters, QuickCommand, ReceiveEncoding, SendOpts, SerialConfig,
     Settings, SettingsStore, DEFAULT_SETTINGS, SETTINGS_VERSION,
