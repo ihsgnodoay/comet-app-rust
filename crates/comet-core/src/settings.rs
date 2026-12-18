@@ -169,34 +169,61 @@ pub static DEFAULT_SETTINGS: std::sync::LazyLock<Settings> = std::sync::LazyLock
 pub struct SettingsStore {
     path: std::path::PathBuf,
     data: Settings,
+    load_warning: Option<String>,
 }
 
 impl SettingsStore {
     pub fn load(path: impl Into<std::path::PathBuf>) -> Self {
         let path = path.into();
         let mut data = Settings::default();
-        let mut dirty = true;
+        let mut dirty = false;
+        let mut load_warning = None;
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
-                let version = value.get("configVersion").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                if let Ok(loaded) = serde_json::from_value::<Settings>(value) {
-                    data = loaded;
-                    dirty = version < SETTINGS_VERSION;
-                    if dirty {
-                        data.mock_enabled = false;
-                        data.devices.clear();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(value) => {
+                    let version = value
+                        .get("configVersion")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
+                    match serde_json::from_value::<Settings>(value) {
+                        Ok(loaded) => {
+                            data = loaded;
+                            dirty = version < SETTINGS_VERSION;
+                            if dirty {
+                                data.mock_enabled = false;
+                                data.devices.clear();
+                            }
+                        }
+                        Err(error) => {
+                            load_warning =
+                                Some(format!("设置文件无效，原文件已保留并使用默认设置：{error}"));
+                        }
                     }
                 }
+                Err(error) => {
+                    load_warning =
+                        Some(format!("设置文件无效，原文件已保留并使用默认设置：{error}"));
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => dirty = true,
+            Err(error) => {
+                load_warning = Some(format!("设置文件读取失败，使用默认设置：{error}"));
             }
         }
         data.mock_enabled = false;
         data.config_version = SETTINGS_VERSION;
-        let store = Self { path, data };
+        let mut store = Self {
+            path,
+            data,
+            load_warning,
+        };
         if dirty {
-            let _ = store.write();
+            if let Err(error) = store.write() {
+                store.load_warning = Some(format!("设置文件保存失败：{error}"));
+            }
         }
         store
     }
@@ -215,6 +242,10 @@ impl SettingsStore {
 
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    pub fn load_warning(&self) -> Option<&str> {
+        self.load_warning.as_deref()
     }
 
     pub fn write(&self) -> std::io::Result<()> {

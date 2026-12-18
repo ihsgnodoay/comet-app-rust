@@ -218,6 +218,7 @@ impl Studio {
         let path = settings_path();
         let store = SettingsStore::load(&path);
         let settings = store.get();
+        let load_warning = store.load_warning().unwrap_or_default().to_owned();
         let device_name = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let search = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let send = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
@@ -283,7 +284,7 @@ impl Studio {
             port_names,
             device_name,
             search,
-            toast: String::new(),
+            toast: load_warning,
             toast_seen: String::new(),
             toast_at: Instant::now(),
             log_sel: None,

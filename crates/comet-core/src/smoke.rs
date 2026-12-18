@@ -359,6 +359,32 @@ fn settings_keep_the_previous_file_until_replace() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn corrupt_settings_are_preserved_and_reported() {
+    let cases: &[(&str, &[u8])] = &[
+        ("malformed", b"{ invalid settings"),
+        ("invalid-schema", b"{}"),
+    ];
+    for (case, corrupt) in cases {
+        let dir = std::env::temp_dir().join(format!(
+            "comet-settings-corrupt-{}-{case}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, corrupt).unwrap();
+
+        let store = SettingsStore::load(&path);
+        let saved = std::fs::read(&path).unwrap();
+        let warning = store.load_warning().is_some();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(saved, *corrupt, "{case} settings were overwritten");
+        assert!(warning, "{case} settings load failure was not reported");
+    }
+}
+
 fn hex(text: &str) -> Vec<u8> {
     (0..text.len())
         .step_by(2)
