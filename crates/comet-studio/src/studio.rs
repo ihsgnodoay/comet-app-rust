@@ -22,10 +22,12 @@ use crate::theme::{self, Palette};
 const BAUDS: &[u32] = &[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 const TITLE_CONTROL_SIZE: f32 = 32.;
 const PANEL_GAP: f32 = 6.;
+// 左右卡片栏与主日志框、主日志框与发送栏之间的距离。
+const SIDE_GAP: f32 = 3.;
 // 左右边卡片栏到窗口左右边框的距离。
 const FRAME_PAD_X: f32 = 1.;
 // 左右卡片栏与串口打印框离标题栏的顶部距离。
-const FRAME_PAD_TOP: f32 = 3.;
+const FRAME_PAD_TOP: f32 = 4.;
 // 卡片栏到窗口底边框的距离。
 const FRAME_PAD_BOTTOM: f32 = 1.;
 const SIDE_PANEL_WIDTH: f32 = 268.;
@@ -907,7 +909,7 @@ impl Studio {
         let acc = theme.acc;
         div()
             .id("side-resizer")
-            .w(px(PANEL_GAP))
+            .w(px(SIDE_GAP))
             .h_full()
             .flex_none()
             .flex()
@@ -1180,7 +1182,7 @@ impl Render for Studio {
                     })
                     .child(self.main_column(theme, multi, window, cx))
                     .when(!self.insp_hidden, |row| {
-                        row.child(self.inspector(theme, cx).ml(px(PANEL_GAP)))
+                        row.child(self.inspector(theme, cx).ml(px(SIDE_GAP)))
                     }),
             )
             .children(self.menu.as_ref().map(|(x, y, session)| self.context_menu(theme, *x, *y, session.clone(), cx)))
@@ -1836,7 +1838,7 @@ impl Studio {
     }
 
     fn main_column(&mut self, theme: &Palette, multi: bool, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let mut column = div().flex_1().flex().flex_col().min_w(px(0.)).min_h(px(0.)).gap(px(PANEL_GAP));
+        let mut column = div().flex_1().flex().flex_col().min_w(px(0.)).min_h(px(0.)).gap(px(SIDE_GAP));
         if self.draft {
             if self.side_settings {
                 column = column.child(self.settings_away(theme, cx));
@@ -2674,32 +2676,7 @@ impl Studio {
 
     fn sendbar(&self, theme: &Palette, pane: u64, cx: &mut Context<Self>) -> gpui::Div {
         let send = self.sends.get(&pane).map(|send| send.input.clone());
-        let mut bar = div().bg(rgb(theme.bg2)).border_1().border_color(rgba(theme.line)).rounded(px(10.)).p(px(12.)).flex().flex_col().gap(px(8.));
-        let mut quick = div().flex().flex_wrap().gap(px(6.)).items_center();
-        quick = quick.child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("快捷"));
-        for command in &self.settings.quick_commands {
-            let cmd = command.cmd.clone();
-            let chip_id = SharedString::from(format!("sendq-{}-{pane}", command.id));
-            quick = quick.child(
-                div()
-                    .id(chip_id)
-                    .px(px(8.))
-                    .h(px(22.))
-                    .rounded(px(11.))
-                    .bg(rgb(theme.bg3))
-                    .text_size(px(11.))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .child(command.label.clone())
-                    .on_click(cx.listener(move |studio, _, _, cx| {
-                        studio.focused = pane;
-                        studio.fill_send(&cmd, cx);
-                        cx.notify();
-                    })),
-            );
-        }
-        bar = bar.child(quick);
+        let mut bar = div().bg(rgb(theme.bg2)).border_1().border_color(rgba(theme.line)).rounded(px(10.)).px(px(8.)).pt(px(6.)).pb(px(8.)).flex().flex_col().gap(px(6.));
         if let Some(send) = send {
             // 输入框默认 56px（2 行）；内容超过 2 行时按行数自动增高，最多 160px（7 行），再多则在框内滚动。
             let line_count = send.read(cx).as_str().split('\n').count().max(1);
