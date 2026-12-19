@@ -31,6 +31,8 @@ const FRAME_PAD_TOP: f32 = 4.;
 // 卡片栏到窗口底边框的距离。
 const FRAME_PAD_BOTTOM: f32 = 1.;
 const SIDE_PANEL_WIDTH: f32 = 268.;
+// 快捷指令输入框宽度：面板宽减去左右边框和列表内边距。
+const QUICK_FIELD_WIDTH: f32 = SIDE_PANEL_WIDTH - 2. - 24.;
 // 左侧卡片栏拖动调宽的上下限：最窄 268px（与默认宽度一致），最宽 420px。
 const SIDE_MIN_WIDTH: f32 = 268.;
 const SIDE_MAX_WIDTH: f32 = 420.;
@@ -176,6 +178,7 @@ pub struct Studio {
     send_hidden: bool,
     quick_open: bool,
     quick_rows: Vec<QuickRow>,
+    quick_reflowing: bool,
     themes_open: bool,
     font_open: bool,
     menu: Option<(gpui::Pixels, gpui::Pixels, String)>,
@@ -306,23 +309,28 @@ impl Studio {
         PaneSend { input, _subscription: subscription }
     }
 
-    fn quick_row(cx: &mut Context<Self>, id: String, cmd: &str) -> QuickRow {
+    fn quick_row(cx: &mut Context<Self>, id: String, cmd: &str, font_size: f32) -> QuickRow {
         let input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
-        if !cmd.is_empty() {
-            input.update(cx, |state, cx| state.emplace(cmd, cx));
+        let logical = quick_logical(cmd);
+        if !logical.is_empty() {
+            input.update(cx, |state, cx| state.emplace(&logical, cx));
         }
+        let _ = font_size;
         let subscription = cx.subscribe(&input, |studio, _, _: &TextChanged, cx| {
+            if studio.quick_reflowing {
+                return;
+            }
             studio.sync_quick_commands(cx);
             cx.notify();
         });
         QuickRow { id, input, _subscription: subscription }
     }
 
-    fn quick_rows_from(cx: &mut Context<Self>, commands: &[comet_core::QuickCommand]) -> Vec<QuickRow> {
+    fn quick_rows_from(cx: &mut Context<Self>, commands: &[comet_core::QuickCommand], font_size: f32) -> Vec<QuickRow> {
         if commands.is_empty() {
-            return vec![Self::quick_row(cx, "q1".into(), "")];
+            return vec![Self::quick_row(cx, "q1".into(), "", font_size)];
         }
-        commands.iter().map(|command| Self::quick_row(cx, command.id.clone(), &command.cmd)).collect()
+        commands.iter().map(|command| Self::quick_row(cx, command.id.clone(), &command.cmd, font_size)).collect()
     }
 
     fn next_quick_id(&self) -> String {
@@ -338,7 +346,7 @@ impl Studio {
 
     fn sync_quick_commands(&mut self, cx: &gpui::App) {
         self.settings.quick_commands = self.quick_rows.iter().map(|row| {
-            let cmd = row.input.read(cx).as_str().to_string();
+            let cmd = quick_logical(row.input.read(cx).as_str());
             let label = self.settings.quick_commands.iter()
                 .find(|command| command.id == row.id)
                 .map(|command| command.label.clone())
@@ -351,11 +359,29 @@ impl Studio {
 
     fn add_quick_row(&mut self, cx: &mut Context<Self>) {
         let id = self.next_quick_id();
-        self.quick_rows.push(Self::quick_row(cx, id, ""));
+        self.quick_rows.push(Self::quick_row(cx, id, "", self.settings.font_size as f32));
         self.sync_quick_commands(cx);
     }
 
-    fn quick_panel(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn reflow_quick_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let font = theme::font_family(&self.settings.font);
+        let font_size = self.settings.font_size as f32;
+        let inputs: Vec<_> = self.quick_rows.iter().map(|row| row.input.clone()).collect();
+        for input in inputs {
+            let wrapped = wrap_quick_command(window, &quick_logical(input.read(cx).as_str()), font, font_size);
+            if input.read(cx).as_str() == wrapped {
+                continue;
+            }
+            self.quick_reflowing = true;
+            input.update(cx, |state, cx| {
+                state.emplace(&wrapped, cx);
+                state.move_to(wrapped.len(), cx);
+            });
+            self.quick_reflowing = false;
+        }
+    }
+
+    fn quick_panel(&self, theme: &Palette, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let mut list = div()
             .id("quick-command-list")
             .flex_1()
@@ -366,25 +392,33 @@ impl Studio {
             .gap(px(8.))
             .px(px(12.))
             .pt(px(12.));
+        let font = theme::font_family(&self.settings.font);
+        let font_size = self.settings.font_size as f32;
+        let line_height = (font_size * 1.5).max(20.);
         for (index, row) in self.quick_rows.iter().enumerate() {
+            let wrapped = wrap_quick_command(window, &quick_logical(row.input.read(cx).as_str()), font, font_size);
+            let lines = wrapped.split('\n').count().max(1) as f32;
+            let height = (18. + lines * line_height).max(36.);
             list = list.child(
-                text_input(("quick-cmd", index))
+                text_area(("quick-cmd", index))
                     .state(row.input.downgrade())
                     .placeholder("输入指令")
                     .placeholder_color(rgb(theme.t3))
                     .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
-                    .w_full()
-                    .h(px(34.))
+                    // 固定宽度，避免滚动列表按最小内容宽度测量时把中文收成竖排。
+                    .w(px(QUICK_FIELD_WIDTH))
+                    .flex_none()
+                    .h(px(height))
                     .px(px(10.))
                     .rounded(px(8.))
                     .bg(rgb(theme.bg0))
                     .border_1()
                     .border_color(rgba(theme.line))
-                    .font_family("Microsoft YaHei")
-                    .text_size(px(13.))
-                    .line_height(px(16.))
-                    .py(px(7.))
-                    .whitespace(gpui::WhiteSpace::Nowrap),
+                    .font_family(font)
+                    .text_size(px(font_size))
+                    .line_height(px(line_height))
+                    .py(px(8.))
+                    .whitespace(gpui::WhiteSpace::Normal),
             );
         }
         side_panel(theme, SIDE_PANEL_WIDTH)
@@ -428,7 +462,7 @@ impl Studio {
         let device_name = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let search = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let sends = HashMap::from([(1, Self::pane_send(cx))]);
-        let quick_rows = Self::quick_rows_from(cx, &settings.quick_commands);
+        let quick_rows = Self::quick_rows_from(cx, &settings.quick_commands, settings.font_size as f32);
         let subs = vec![
             cx.subscribe(&device_name, |studio, _, _: &TextChanged, cx| {
                 studio.log_sel = None;
@@ -460,6 +494,7 @@ impl Studio {
             send_hidden: settings.send_hidden,
             quick_open: false,
             quick_rows,
+            quick_reflowing: false,
             font_open: !settings.font_collapsed,
             store,
             settings,
@@ -1255,6 +1290,9 @@ impl FiltersCopy for Option<&PaneUi> {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.quick_open {
+            self.reflow_quick_rows(window, cx);
+        }
         let theme = theme::theme(&self.settings.theme);
         let multi = self.layout.panes().len() > 1;
         div()
@@ -1307,7 +1345,7 @@ impl Render for Studio {
                     })
                     .child(self.main_column(theme, multi, window, cx))
                     .when(self.quick_open, |row| {
-                        row.child(self.quick_panel(theme, cx).ml(px(SIDE_GAP)))
+                        row.child(self.quick_panel(theme, window, cx).ml(px(SIDE_GAP)))
                     })
                     .when(!self.quick_open && !self.insp_hidden, |row| {
                         row.child(self.inspector(theme, cx).ml(px(SIDE_GAP)))
@@ -1722,7 +1760,7 @@ impl Studio {
             if command.cmd.trim().is_empty() {
                 continue;
             }
-            let cmd = command.cmd.clone();
+            let cmd = quick_logical(&command.cmd);
             commands = commands.child(
                 div()
                     .id(SharedString::from(format!("quick-{}", command.id)))
@@ -3677,6 +3715,42 @@ fn hue_color(hue: u32) -> u32 {
     (channel(r) << 16) | (channel(g) << 8) | channel(b)
 }
 
+fn quick_logical(text: &str) -> String {
+    text.chars().filter(|ch| *ch != '\n' && *ch != '\r').collect()
+}
+
+fn wrap_quick_command(window: &Window, text: &str, font: &str, font_size: f32) -> String {
+    const WIDTH: f32 = QUICK_FIELD_WIDTH - 20. - 2.;
+    let mut style = window.text_style();
+    style.font_family = font.to_owned().into();
+    style.font_size = px(font_size).into();
+    let mut out = String::new();
+    let mut line = String::new();
+    for ch in text.chars() {
+        let mut next = line.clone();
+        next.push(ch);
+        let run = style.to_run(next.len());
+        let width = window.text_system().shape_line(next.clone().into(), px(font_size), &[run]).width;
+        if !line.is_empty() && width.as_f32() > WIDTH {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&line);
+            line.clear();
+            line.push(ch);
+        } else {
+            line.push(ch);
+        }
+    }
+    if !line.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
 fn settings_path() -> PathBuf {
     let base = std::env::var("APPDATA").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from("."));
     base.join("comet-serial-studio").join("settings.json")
@@ -3684,7 +3758,7 @@ fn settings_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{Filters, LogDir, LogSelection, SessionStore, TextPoint};
+    use super::{quick_logical, Filters, LogDir, LogSelection, SessionStore, TextPoint};
 
     #[test]
     fn reverse_selection_copies_visible_utf8_and_preserves_blank_lines() {
@@ -3708,6 +3782,11 @@ mod tests {
         sessions.clear(&sel.session);
         sessions.add_line(&sel.session, LogDir::Rx, "新行", 0);
         assert_eq!(sel.selected_text(sessions.visible_lines(&sel.session), &filters), None);
+    }
+
+    #[test]
+    fn long_quick_command_keeps_logical_text_after_wrap_marks() {
+        assert_eq!(quick_logical("aaaa\naaaa"), "aaaaaaaa");
     }
 }
 
