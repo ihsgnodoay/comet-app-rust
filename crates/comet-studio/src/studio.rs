@@ -120,6 +120,12 @@ struct PaneSend {
     _subscription: gpui::Subscription,
 }
 
+struct QuickRow {
+    id: String,
+    input: Entity<EditableTextState>,
+    _subscription: gpui::Subscription,
+}
+
 struct TabTooltip {
     name: SharedString,
     theme: &'static Palette,
@@ -168,6 +174,8 @@ pub struct Studio {
     nav_hidden: bool,
     insp_hidden: bool,
     send_hidden: bool,
+    quick_open: bool,
+    quick_rows: Vec<QuickRow>,
     themes_open: bool,
     font_open: bool,
     menu: Option<(gpui::Pixels, gpui::Pixels, String)>,
@@ -298,6 +306,120 @@ impl Studio {
         PaneSend { input, _subscription: subscription }
     }
 
+    fn quick_row(cx: &mut Context<Self>, id: String, cmd: &str) -> QuickRow {
+        let input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        if !cmd.is_empty() {
+            input.update(cx, |state, cx| state.emplace(cmd, cx));
+        }
+        let subscription = cx.subscribe(&input, |studio, _, _: &TextChanged, cx| {
+            studio.sync_quick_commands(cx);
+            cx.notify();
+        });
+        QuickRow { id, input, _subscription: subscription }
+    }
+
+    fn quick_rows_from(cx: &mut Context<Self>, commands: &[comet_core::QuickCommand]) -> Vec<QuickRow> {
+        if commands.is_empty() {
+            return vec![Self::quick_row(cx, "q1".into(), "")];
+        }
+        commands.iter().map(|command| Self::quick_row(cx, command.id.clone(), &command.cmd)).collect()
+    }
+
+    fn next_quick_id(&self) -> String {
+        let mut n = self.quick_rows.len() + 1;
+        loop {
+            let id = format!("q{n}");
+            if !self.quick_rows.iter().any(|row| row.id == id) {
+                return id;
+            }
+            n += 1;
+        }
+    }
+
+    fn sync_quick_commands(&mut self, cx: &gpui::App) {
+        self.settings.quick_commands = self.quick_rows.iter().map(|row| {
+            let cmd = row.input.read(cx).as_str().to_string();
+            let label = self.settings.quick_commands.iter()
+                .find(|command| command.id == row.id)
+                .map(|command| command.label.clone())
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| cmd.clone());
+            comet_core::QuickCommand { id: row.id.clone(), label, cmd }
+        }).collect();
+        self.save();
+    }
+
+    fn add_quick_row(&mut self, cx: &mut Context<Self>) {
+        let id = self.next_quick_id();
+        self.quick_rows.push(Self::quick_row(cx, id, ""));
+        self.sync_quick_commands(cx);
+    }
+
+    fn quick_panel(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let mut list = div()
+            .id("quick-command-list")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(12.))
+            .pt(px(12.));
+        for (index, row) in self.quick_rows.iter().enumerate() {
+            list = list.child(
+                text_input(("quick-cmd", index))
+                    .state(row.input.downgrade())
+                    .placeholder("输入指令")
+                    .placeholder_color(rgb(theme.t3))
+                    .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                    .w_full()
+                    .h(px(34.))
+                    .px(px(10.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme.bg0))
+                    .border_1()
+                    .border_color(rgba(theme.line))
+                    .font_family("Microsoft YaHei")
+                    .text_size(px(13.))
+                    .line_height(px(16.))
+                    .py(px(7.))
+                    .whitespace(gpui::WhiteSpace::Nowrap),
+            );
+        }
+        side_panel(theme, SIDE_PANEL_WIDTH)
+            .id("quick-panel")
+            .flex_col()
+            .child(
+                div()
+                    .h(px(36.))
+                    .px(px(12.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(13.))
+                    .child("快捷指令"),
+            )
+            .child(list)
+            .child(
+                div().px(px(12.)).py(px(12.)).child(
+                    div()
+                        .id("quick-add-row")
+                        .h(px(32.))
+                        .rounded(px(8.))
+                        .bg(rgb(theme.bg3))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .child("添加一行")
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.add_quick_row(cx);
+                            cx.notify();
+                        })),
+                ),
+            )
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         let path = settings_path();
         let store = SettingsStore::load(&path);
@@ -306,6 +428,7 @@ impl Studio {
         let device_name = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let search = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let sends = HashMap::from([(1, Self::pane_send(cx))]);
+        let quick_rows = Self::quick_rows_from(cx, &settings.quick_commands);
         let subs = vec![
             cx.subscribe(&device_name, |studio, _, _: &TextChanged, cx| {
                 studio.log_sel = None;
@@ -335,6 +458,8 @@ impl Studio {
             nav_hidden: false,
             insp_hidden: settings.insp_hidden,
             send_hidden: settings.send_hidden,
+            quick_open: false,
+            quick_rows,
             font_open: !settings.font_collapsed,
             store,
             settings,
@@ -1181,7 +1306,10 @@ impl Render for Studio {
                             .child(self.side_resizer(theme, cx))
                     })
                     .child(self.main_column(theme, multi, window, cx))
-                    .when(!self.insp_hidden, |row| {
+                    .when(self.quick_open, |row| {
+                        row.child(self.quick_panel(theme, cx).ml(px(SIDE_GAP)))
+                    })
+                    .when(!self.quick_open && !self.insp_hidden, |row| {
                         row.child(self.inspector(theme, cx).ml(px(SIDE_GAP)))
                     }),
             )
@@ -1258,8 +1386,13 @@ impl Studio {
         bar = bar.child(drag);
         // 右侧面板开关与窗口控制按钮：无边框，间距收紧为 4px。
         let mut controls = div().flex().items_center().gap(px(4.));
-        controls = controls.child(self.tool_button("insp-toggle", theme, ToolIcon::PanelRight, !self.insp_hidden, cx.listener(|studio, _, _, cx| {
-            studio.insp_hidden = !studio.insp_hidden;
+        controls = controls.child(self.tool_button("insp-toggle", theme, ToolIcon::PanelRight, !self.insp_hidden && !self.quick_open, cx.listener(|studio, _, _, cx| {
+            if studio.quick_open {
+                studio.quick_open = false;
+                studio.insp_hidden = false;
+            } else {
+                studio.insp_hidden = !studio.insp_hidden;
+            }
             studio.settings.insp_hidden = studio.insp_hidden;
             studio.save();
             cx.notify();
@@ -1586,6 +1719,9 @@ impl Studio {
         );
         let mut commands = div().px(px(8.)).py(px(4.)).flex().flex_col();
         for command in self.settings.quick_commands.clone() {
+            if command.cmd.trim().is_empty() {
+                continue;
+            }
             let cmd = command.cmd.clone();
             commands = commands.child(
                 div()
@@ -2728,6 +2864,10 @@ impl Studio {
                 .child(self.seg(SharedString::from(format!("opt-crlf-{pane}")), theme, "CRLF", opts.crlf, cx.listener(|studio, _, _, cx| { studio.settings.send_opts.crlf = !studio.settings.send_opts.crlf; studio.save(); cx.notify(); })))
                 .child(self.seg(SharedString::from(format!("opt-timer-{pane}")), theme, "定时", opts.timer, cx.listener(|studio, _, _, cx| { studio.settings.send_opts.timer = !studio.settings.send_opts.timer; studio.save(); cx.notify(); })))
                 .child(self.seg(SharedString::from(format!("opt-echo-{pane}")), theme, "回显", opts.echo, cx.listener(|studio, _, _, cx| { studio.settings.send_opts.echo = !studio.settings.send_opts.echo; studio.save(); cx.notify(); })))
+                .child(self.seg(SharedString::from(format!("opt-quick-{pane}")), theme, "快捷", self.quick_open, cx.listener(|studio, _, _, cx| {
+                    studio.quick_open = !studio.quick_open;
+                    cx.notify();
+                })))
                 .child(div().flex_1())
                 .child(
                     div()
