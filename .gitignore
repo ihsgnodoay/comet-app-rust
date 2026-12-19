@@ -29,3 +29,6 @@ Desktop.ini
 
 .cursor/
 .workbuddy-ai
+.vscode/
+.audit
+.agent

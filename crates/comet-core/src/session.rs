@@ -1,6 +1,8 @@
 //! 每个可见会话一份日志、字节计数和 HEX 环形缓冲。
 //! 构造时会放一个名为「内部」的兜底会话，它不出现在标签上。
 
+use std::fmt::Write;
+
 use crate::settings::ReceiveEncoding;
 use crate::text::SerialText;
 
@@ -350,21 +352,22 @@ impl SessionStore {
         self.get(session_id).map(|session| session.lines.clone()).unwrap_or_default()
     }
 
-    pub fn visible_lines(&self, session_id: &str) -> Vec<LogLine> {
-        let lines = self.lines(session_id);
-        if lines.len() > VISIBLE_LINE_CAP {
-            lines[lines.len() - VISIBLE_LINE_CAP..].to_vec()
-        } else {
-            lines
-        }
+    pub fn visible_lines(&self, session_id: &str) -> &[LogLine] {
+        let Some(session) = self.get(session_id) else { return &[] };
+        let lines = &session.lines;
+        &lines[lines.len().saturating_sub(VISIBLE_LINE_CAP)..]
     }
 
     pub fn log_text(&self, session_id: &str) -> String {
-        self.lines(session_id)
-            .into_iter()
-            .map(|line| format!("[{}] [{:<4}] {}", line.ts, line.dir.label(), line.text))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let mut text = String::new();
+        let Some(session) = self.get(session_id) else { return text };
+        for line in &session.lines {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            write!(text, "[{}] [{:<4}] {}", line.ts, line.dir.label(), line.text).unwrap();
+        }
+        text
     }
 
     pub fn hex_rows(&self, session_id: &str, max_rows: usize) -> Vec<HexRow> {

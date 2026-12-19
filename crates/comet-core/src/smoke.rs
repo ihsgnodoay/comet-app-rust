@@ -1,6 +1,6 @@
 use crate::{
     build_frame, crc8, normalize_hex, FrameParser, HexRow, Layout, LogDir, ParseEvent, PortTable,
-    ReceiveEncoding, SerialText, SessionStore, Settings, SettingsStore, SplitDirection,
+    ReceiveEncoding, SerialText, SessionStore, Settings, SettingsStore, SplitDirection, VISIBLE_LINE_CAP,
 };
 
 fn frames_of(events: Vec<ParseEvent>) -> Vec<crate::Frame> {
@@ -285,6 +285,34 @@ fn frame_bytes_stay_out_of_the_text_log() {
         .collect::<String>()
         .to_lowercase();
     assert_eq!(flat, packet.iter().map(|byte| format!("{byte:02x}")).collect::<String>());
+}
+
+#[test]
+fn visible_tail_and_full_export_survive_log_rotation() {
+    let mut store = SessionStore::new();
+    let id = store.create("滚动日志");
+    assert!(store.visible_lines(&id).is_empty());
+    for n in 0..5128 {
+        store.add_line(&id, LogDir::Rx, format!("行 {n}"), 0);
+    }
+
+    let tail: &[crate::LogLine] = store.visible_lines(&id);
+    assert_eq!(tail.len(), VISIBLE_LINE_CAP);
+    assert_eq!(tail.first().unwrap().id, 5128 - VISIBLE_LINE_CAP as u64);
+    assert_eq!(tail.last().unwrap().text, "行 5127");
+    let export = store.log_text(&id);
+    assert_eq!(export.lines().count(), 5000);
+    assert!(export.lines().next().unwrap().ends_with("] [RX  ] 行 128"));
+    assert!(export.ends_with("] [RX  ] 行 5127"));
+
+    store.clear(&id);
+    assert!(store.visible_lines(&id).is_empty());
+    let next = store.add_line(&id, LogDir::Warn, "新日志", 0);
+    assert_eq!(store.visible_lines(&id), std::slice::from_ref(&next));
+    assert_eq!(store.log_text(&id), format!("[{}] [WARN] 新日志", next.ts));
+    store.remove(&id);
+    assert!(store.visible_lines(&id).is_empty());
+    assert!(store.log_text(&id).is_empty());
 }
 
 #[test]
