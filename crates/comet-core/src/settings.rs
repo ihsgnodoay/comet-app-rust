@@ -64,6 +64,19 @@ pub struct DeviceRecord {
     pub tag: String,
     pub parity: String,
     pub online: bool,
+    /// 空或 `serial` 表示串口；`tcp-client` / `tcp-server` 表示 TCP。
+    #[serde(default)]
+    pub transport: String,
+    #[serde(default)]
+    pub tcp_host: String,
+    #[serde(default)]
+    pub tcp_port: u16,
+}
+
+impl DeviceRecord {
+    pub fn is_tcp(&self) -> bool {
+        self.transport == "tcp-client" || self.transport == "tcp-server"
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

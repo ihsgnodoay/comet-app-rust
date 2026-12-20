@@ -9,7 +9,7 @@ use comet_core::{
     LogLine, ParseEvent, PortTable, ReceiveEncoding, SerialConfig, SessionStore,
     Settings, SettingsStore, SplitDirection,
 };
-use comet_serial::{serial_ports, Modem, Reply, SerialHost};
+use comet_serial::{serial_ports, Modem, Reply, SerialHost, TcpConfig, TcpEvent, TcpHost, TcpRole};
 use gpui::{
     deferred, div, list, prelude::*, px, rgb, rgba, ClipboardItem,
     Context, Entity, FocusHandle, ListAlignment, ListState, MouseButton, ScrollHandle, SharedString, Window,
@@ -62,14 +62,62 @@ enum UiMsg {
         host: SerialHost,
         result: Result<Modem, String>,
     },
+    TcpReady {
+        session: String,
+        path: String,
+        created: bool,
+        host: Option<TcpHost>,
+        result: Result<(), String>,
+        role: TcpRole,
+        peer_host: String,
+        peer_port: u16,
+        name: String,
+    },
     Export {
         text: String,
         path: Option<PathBuf>,
     },
 }
 
+enum LinkHost {
+    Serial(SerialHost),
+    Tcp(TcpHost),
+}
+
+impl LinkHost {
+    fn write(&self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Serial(host) => host.write(data),
+            Self::Tcp(host) => host.write(data),
+        }
+    }
+
+    fn close(&self) {
+        match self {
+            Self::Serial(host) => {
+                let _ = host.close();
+            }
+            Self::Tcp(host) => host.shutdown(),
+        }
+    }
+
+    fn shutdown(&self) {
+        match self {
+            Self::Serial(host) => host.shutdown(),
+            Self::Tcp(host) => host.shutdown(),
+        }
+    }
+
+    fn signals(&self, dtr: bool, rts: bool) -> Result<Modem, String> {
+        match self {
+            Self::Serial(host) => host.signals(dtr, rts),
+            Self::Tcp(_) => Ok(Modem { dtr, rts, dsr: false, cts: false, dcd: false }),
+        }
+    }
+}
+
 struct Link {
-    host: SerialHost,
+    host: LinkHost,
     parser: FrameParser,
     path: String,
 }
@@ -159,6 +207,8 @@ pub struct Studio {
     sel_device: Option<String>,
     /// 侧边栏是否显示「连接设置」面板（双击设备打开）。
     side_settings: bool,
+    /// 侧边栏当前显示 TCP 连接，而不是串口设备列表。
+    side_tcp: bool,
     /// 左侧卡片栏拖动调宽中：记录按下时的指针 x 与起始宽度。
     side_drag: Option<(f32, f32)>,
     /// 删除已连接设备时的二次确认（设备 id + 首次点击时间）。
@@ -187,6 +237,10 @@ pub struct Studio {
     form: SerialConfig,
     device_name: Entity<EditableTextState>,
     search: Entity<EditableTextState>,
+    tcp_role: TcpRole,
+    tcp_host: Entity<EditableTextState>,
+    tcp_port: Entity<EditableTextState>,
+    tcp_hosts: Vec<String>,
     toast: String,
     // 上一次轮询看到的提示内容与出现时间，用于提示 2 秒后自动关闭。
     toast_seen: String,
@@ -214,6 +268,7 @@ enum Picker {
     Flow,
     Encoding,
     Font,
+    TcpHost,
 }
 
 /// 日志文本中的位置：某一行日志（按 LogLine.id 标识）正文里的 UTF-8 字节偏移。
@@ -461,6 +516,16 @@ impl Studio {
         let load_warning = store.load_warning().unwrap_or_default().to_owned();
         let device_name = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let search = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let tcp_host = cx.new(|cx| {
+            let mut state = EditableTextState::new(StringStorage::default(), cx);
+            state.emplace("127.0.0.1", cx);
+            state
+        });
+        let tcp_port = cx.new(|cx| {
+            let mut state = EditableTextState::new(StringStorage::default(), cx);
+            state.emplace("9000", cx);
+            state
+        });
         let sends = HashMap::from([(1, Self::pane_send(cx))]);
         let quick_rows = Self::quick_rows_from(cx, &settings.quick_commands, settings.font_size as f32);
         let subs = vec![
@@ -504,6 +569,7 @@ impl Studio {
             bindings: HashMap::new(),
             sel_device: None,
             side_settings: false,
+            side_tcp: false,
             side_drag: None,
             arm_remove: None,
             order: Vec::new(),
@@ -522,6 +588,10 @@ impl Studio {
             port_names,
             device_name,
             search,
+            tcp_role: TcpRole::Client,
+            tcp_host,
+            tcp_port,
+            tcp_hosts: detected_tcp_hosts(TcpRole::Client),
             toast: load_warning,
             toast_seen: String::new(),
             toast_at: Instant::now(),
@@ -577,7 +647,7 @@ impl Studio {
                     match result {
                         Ok(modem) => {
                             self.modem = modem;
-                            self.links.insert(session.clone(), Link { host, parser: FrameParser::new(), path: path.clone() });
+                            self.links.insert(session.clone(), Link { host: LinkHost::Serial(host), parser: FrameParser::new(), path: path.clone() });
                             let device_id = self.bind_device(&session, &config);
                             if self.focused_session().as_deref() == Some(session.as_str()) {
                                 self.sel_device = Some(device_id);
@@ -590,6 +660,37 @@ impl Studio {
                             self.ports.disconnect(&session);
                             if created {
                                 // 新建的标签连接失败：回滚标签，回到配置表单并显示失败原因。
+                                self.close_session(&session);
+                                self.draft = true;
+                            }
+                            self.sync_device_online();
+                            self.toast = error;
+                        }
+                    }
+                }
+                UiMsg::TcpReady { session, path, created, host, result, role, peer_host, peer_port, name } => {
+                    self.busy = false;
+                    match (result, host) {
+                        (Ok(()), Some(host)) => {
+                            self.links.insert(session.clone(), Link { host: LinkHost::Tcp(host), parser: FrameParser::new(), path: path.clone() });
+                            let device_id = self.bind_tcp_device(&session, role, &peer_host, peer_port, &name);
+                            if self.focused_session().as_deref() == Some(session.as_str()) {
+                                self.sel_device = Some(device_id);
+                                self.side_tcp = true;
+                                self.side_settings = false;
+                            }
+                            self.sessions.add_line(&session, LogDir::Sys, path.clone(), 0);
+                            self.sync_device_online();
+                            self.save();
+                            self.toast = path;
+                        }
+                        (Ok(()), None) => {
+                            self.ports.disconnect(&session);
+                            self.toast = "TCP 连接没有建立".into();
+                        }
+                        (Err(error), _) => {
+                            self.ports.disconnect(&session);
+                            if created {
                                 self.close_session(&session);
                                 self.draft = true;
                             }
@@ -613,12 +714,32 @@ impl Studio {
             let Some(link) = self.links.get_mut(&id) else { continue };
             let link_path = link.path.clone();
             let mut data = Vec::new();
+            let mut notes = Vec::new();
             let mut closed = None;
-            while let Some(event) = link.host.try_event() {
-                match event {
-                    Reply::Data { data: chunk } => data.extend(chunk),
-                    Reply::Closed { error } => closed = Some(error.unwrap_or_else(|| "串口已关闭".into())),
-                    Reply::SettingSignals | Reply::Result { .. } => {}
+            match &link.host {
+                LinkHost::Serial(host) => {
+                    while let Some(event) = host.try_event() {
+                        match event {
+                            Reply::Data { data: chunk } => data.extend(chunk),
+                            Reply::Closed { error } => closed = Some(error.unwrap_or_else(|| "串口已关闭".into())),
+                            Reply::SettingSignals | Reply::Result { .. } => {}
+                        }
+                    }
+                }
+                LinkHost::Tcp(host) => {
+                    while let Some(event) = host.try_event() {
+                        match event {
+                            TcpEvent::Data(chunk) => data.extend(chunk),
+                            TcpEvent::Note(note) => notes.push(note),
+                            TcpEvent::Closed(error) => closed = Some(error),
+                        }
+                    }
+                }
+            }
+            if !notes.is_empty() {
+                dirty = true;
+                for note in notes {
+                    self.sessions.add_line(&id, LogDir::Sys, note, 0);
                 }
             }
             if !data.is_empty() {
@@ -660,7 +781,7 @@ impl Studio {
     /// 端口被动断开（设备拔出、串口进程退出或读错误）：移除连接并同步所有连接态。
     fn auto_disconnect(&mut self, session: &str, message: String) {
         let Some(link) = self.links.remove(session) else { return };
-        let _ = link.host.close();
+        link.host.close();
         link.host.shutdown();
         self.ports.disconnect(session);
         if self.form.path == link.path {
@@ -706,10 +827,63 @@ impl Studio {
     }
 
     /// 下拉列表可选的端口：真实存在的串口，加上仍被会话占用的端口。
+    fn refresh_tcp_hosts(&mut self, cx: &mut Context<Self>) {
+        self.tcp_hosts = detected_tcp_hosts(self.tcp_role);
+        let current = self.tcp_host.read(cx).as_str().trim().to_string();
+        if !current.is_empty() && !self.tcp_hosts.iter().any(|host| host == &current) {
+            self.tcp_hosts.push(current);
+        }
+    }
+
+    fn tcp_host_choice(&self, theme: &Palette, label: &'static str, cx: &mut Context<Self>) -> gpui::Div {
+        let value = self.tcp_host.read(cx).as_str().trim().to_string();
+        let shown = if value.is_empty() {
+            if self.tcp_role == TcpRole::Client { "127.0.0.1".to_string() } else { "0.0.0.0".to_string() }
+        } else {
+            value
+        };
+        let open = self.picker == Some(Picker::TcpHost);
+        let mut field = div().flex().flex_col().gap(px(4.));
+        field = field.child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child(label));
+        let mut anchor = div().relative().w_full().child(
+            div()
+                .id("tcp-host-picker")
+                .h(px(36.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .bg(rgb(theme.bg2))
+                .border_1()
+                .border_color(rgba(theme.line2))
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .child(div().min_w(px(0.)).truncate().line_height(px(20.)).child(shown))
+                .child(system_icon("\u{E70D}", 10.).text_color(rgb(theme.t2)))
+                .on_click(cx.listener(|studio, _, _, cx| {
+                    studio.refresh_tcp_hosts(cx);
+                    studio.picker = if studio.picker == Some(Picker::TcpHost) { None } else { Some(Picker::TcpHost) };
+                    cx.stop_propagation();
+                    cx.notify();
+                })),
+        );
+        if open {
+            anchor = anchor.child(deferred(
+                self.picker_list(theme, Picker::TcpHost, cx)
+                    .absolute()
+                    .top(px(38.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .shadow(vec![gpui::BoxShadow::new(px(0.), px(8.), rgba(0x00000080)).blur_radius(px(24.))]),
+            ));
+        }
+        field.child(anchor)
+    }
+
     fn port_options(&self) -> Vec<String> {
         let mut ports = self.port_names.clone();
         for link in self.links.values() {
-            if !link.path.is_empty() && !ports.contains(&link.path) {
+            if is_com_port(&link.path) && !ports.contains(&link.path) {
                 ports.push(link.path.clone());
             }
         }
@@ -814,9 +988,169 @@ impl Studio {
         });
     }
 
+    fn connect_tcp(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let host = self.tcp_host.read(cx).as_str().trim().to_string();
+        let port_text = self.tcp_port.read(cx).as_str().trim().to_string();
+        let Ok(port) = port_text.parse::<u16>() else {
+            self.toast = "端口必须是 1 到 65535 的数字".into();
+            cx.notify();
+            return;
+        };
+        if port == 0 || host.is_empty() {
+            self.toast = if self.tcp_role == TcpRole::Client {
+                "请填写主机和端口".into()
+            } else {
+                "请填写监听地址和端口".into()
+            };
+            cx.notify();
+            return;
+        }
+        let role = self.tcp_role;
+        let key = tcp_key(role, &host, port);
+        if let Some(owner) = self.ports.owner(&key).map(str::to_owned) {
+            if self.links.contains_key(&owner) {
+                self.focus_session(&owner, cx);
+                self.draft = false;
+                self.toast = format!("{key} 已在连接中，已切换到该会话");
+                cx.notify();
+                return;
+            }
+            self.ports.disconnect(&owner);
+        }
+        let label = tcp_label(role, &host, port);
+        let name = self.sel_device
+            .as_ref()
+            .and_then(|id| self.settings.devices.iter().find(|device| &device.id == id && device.is_tcp()))
+            .map(|device| device.name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| label.clone());
+        let reuse = self.sel_device
+            .clone()
+            .and_then(|id| self.bound_session(&id))
+            .filter(|session| self.order.contains(session) && !self.links.contains_key(session));
+        let mut created = false;
+        let session = if let Some(current) = reuse {
+            current
+        } else {
+            let id = self.sessions.create(name.clone());
+            self.order.push(id.clone());
+            self.tab_scroll.scroll_to_item(self.order.len() - 1);
+            self.assign_tab_color(&id);
+            self.layout = self.layout.set_session(self.focused, Some(id.clone()));
+            created = true;
+            id
+        };
+        if let Err(error) = self.ports.connect(&session, &key) {
+            if created {
+                self.close_session(&session);
+            }
+            self.toast = error;
+            cx.notify();
+            return;
+        }
+        self.draft = false;
+        self.sessions.rename(&session, name.clone());
+        self.sessions.reset_receive_text(&session, self.form.receive_encoding);
+        self.busy = true;
+        let tx = self.inbox_tx.clone();
+        let session_for_thread = session.clone();
+        std::thread::spawn(move || {
+            let (host_io, result) = match TcpHost::start(TcpConfig { role, host: host.clone(), port }) {
+                Ok(tcp) => (Some(tcp), Ok(())),
+                Err(error) => (None, Err(error)),
+            };
+            let _ = tx.send(UiMsg::TcpReady {
+                session: session_for_thread,
+                path: label,
+                created,
+                host: host_io,
+                result,
+                role,
+                peer_host: host,
+                peer_port: port,
+                name,
+            });
+        });
+    }
+
+    fn bind_tcp_device(&mut self, session: &str, role: TcpRole, host: &str, port: u16, name: &str) -> String {
+        let transport = match role {
+            TcpRole::Client => "tcp-client",
+            TcpRole::Server => "tcp-server",
+        };
+        let tag = match role {
+            TcpRole::Client => "TCP Client",
+            TcpRole::Server => "TCP Server",
+        };
+        let display = format!("{host}:{port}");
+        let prefer = self.sel_device.clone();
+        let mut index = prefer.as_ref().and_then(|id| {
+            self.settings.devices.iter().position(|device| &device.id == id && device.is_tcp())
+        });
+        if index.is_none() {
+            index = self.settings.devices.iter().position(|device| {
+                device.transport == transport && device.tcp_host == host && device.tcp_port == port
+            });
+        }
+        let id = if let Some(pos) = index {
+            let record = &mut self.settings.devices[pos];
+            record.name = name.to_string();
+            record.port = display;
+            record.transport = transport.into();
+            record.tcp_host = host.to_string();
+            record.tcp_port = port;
+            record.tag = tag.into();
+            record.chip = "TCP".into();
+            record.id.clone()
+        } else {
+            let id = self.new_device_id();
+            self.settings.devices.push(DeviceRecord {
+                id: id.clone(),
+                name: name.to_string(),
+                port: display,
+                baud_rate: 0,
+                data_bits: None,
+                stop_bits: None,
+                flow_control: None,
+                receive_encoding: Some(self.form.receive_encoding),
+                dtr: None,
+                rts: None,
+                chip: "TCP".into(),
+                tag: tag.into(),
+                parity: String::new(),
+                online: false,
+                transport: transport.into(),
+                tcp_host: host.to_string(),
+                tcp_port: port,
+            });
+            id
+        };
+        self.bindings.insert(session.to_string(), id.clone());
+        id
+    }
+
+    fn fill_tcp_form(&mut self, device: &DeviceRecord, cx: &mut Context<Self>) {
+        self.tcp_role = if device.transport == "tcp-server" { TcpRole::Server } else { TcpRole::Client };
+        let host = device.tcp_host.clone();
+        let port = device.tcp_port.to_string();
+        self.tcp_host.update(cx, |state, cx| state.emplace(&host, cx));
+        self.tcp_port.update(cx, |state, cx| state.emplace(&port, cx));
+        self.refresh_tcp_hosts(cx);
+    }
+
+    fn tcp_target_connected(&self) -> bool {
+        self.sel_device.as_ref().is_some_and(|id| {
+            self.settings.devices.iter().any(|device| &device.id == id && device.is_tcp())
+                && self.is_device_online(id)
+        })
+    }
+
     fn disconnect_session(&mut self, session: &str) {
         if let Some(link) = self.links.remove(session) {
-            let _ = link.host.close();
+            link.host.close();
             link.host.shutdown();
         }
         self.ports.disconnect(session);
@@ -885,7 +1219,7 @@ impl Studio {
         let parity = parity_label(&config.parity).to_string();
         let mut index = None;
         if let Some(id) = prefer_id {
-            if let Some(pos) = self.settings.devices.iter().position(|device| device.id == id) {
+            if let Some(pos) = self.settings.devices.iter().position(|device| device.id == id && !device.is_tcp()) {
                 let record = &self.settings.devices[pos];
                 // 端口一致，或这条设备当前没连着（允许改端口），就更新它。
                 if record.port == config.path || !self.is_device_online(&record.id) {
@@ -894,7 +1228,7 @@ impl Studio {
             }
         }
         if index.is_none() {
-            index = self.settings.devices.iter().position(|device| device.port == config.path);
+            index = self.settings.devices.iter().position(|device| !device.is_tcp() && device.port == config.path);
         }
         match index {
             Some(pos) => {
@@ -934,6 +1268,9 @@ impl Studio {
                     tag: "串口".into(),
                     parity,
                     online: false,
+                    transport: String::new(),
+                    tcp_host: String::new(),
+                    tcp_port: 0,
                 });
                 id
             }
@@ -1016,7 +1353,14 @@ impl Studio {
             .and_then(|id| self.settings.devices.iter().find(|device| device.id == id))
             .cloned()
         {
-            self.fill_form_from_device(&device, cx);
+            if device.is_tcp() {
+                self.side_tcp = true;
+                self.side_settings = false;
+                self.fill_tcp_form(&device, cx);
+            } else {
+                self.side_tcp = false;
+                self.fill_form_from_device(&device, cx);
+            }
         }
     }
 
@@ -1029,9 +1373,16 @@ impl Studio {
             return;
         };
         self.sel_device = Some(device.id.clone());
-        self.fill_form_from_device(&device, cx);
+        if device.is_tcp() {
+            self.side_tcp = true;
+            self.side_settings = false;
+            self.fill_tcp_form(&device, cx);
+        } else {
+            self.side_tcp = false;
+            self.fill_form_from_device(&device, cx);
+        }
         self.picker = None;
-        if show_config {
+        if show_config && !device.is_tcp() {
             self.side_settings = true;
             self.nav_hidden = false;
             if let Some(session) = self.bound_session(&device.id).filter(|session| self.links.contains_key(session)) {
@@ -1098,7 +1449,17 @@ impl Studio {
         self.picker = None;
         // 直接进入主区域的新建串口会话表单（侧边栏保持设备列表），不再经过“连接设置在左侧边栏”的过渡页。
         self.side_settings = false;
+        self.side_tcp = false;
         self.device_name.update(cx, |state, cx| state.emplace("", cx));
+    }
+
+    fn start_new_tcp(&mut self, _cx: &mut Context<Self>) {
+        self.side_tcp = true;
+        self.side_settings = false;
+        self.draft = true;
+        self.sel_device = None;
+        self.picker = None;
+        self.nav_hidden = false;
     }
 
     fn remove_device(&mut self, device_id: &str, _cx: &mut Context<Self>) {
@@ -1554,9 +1915,10 @@ impl Studio {
 
     fn sidebar(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         let query = self.search.read(cx).as_str().to_lowercase();
-        let count = self.settings.devices.len();
+        let count = self.settings.devices.iter().filter(|device| !device.is_tcp()).count();
+        let devices_on = !self.side_tcp && !self.side_settings;
         let mut side = side_panel(theme, self.side_width());
-        // 窄栏只保留一个插头按钮（原顶部脉冲方块与下方插头重复，按截图要求合并为插头按钮）。
+        // 窄栏：插头打开串口设备，下面的 TCP 按钮单独打开 TCP 连接。
         side = side.child(
             div()
                 .w(px(46.))
@@ -1574,20 +1936,61 @@ impl Studio {
                         .id("rail-devices")
                         .size(px(32.))
                         .rounded(px(8.))
-                        .bg(if self.side_settings { rgb(theme.bg3) } else { rgba((theme.ok << 8) | 0x2e) })
+                        .bg(if devices_on { rgba((theme.ok << 8) | 0x2e) } else { rgb(theme.bg3) })
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
                         .hover(|style| style.bg(rgb(theme.bg3)))
-                        .child(plug_icon(rgb(if self.side_settings { theme.t2 } else { theme.ok })))
+                        .child(plug_icon(rgb(if devices_on { theme.ok } else { theme.t2 })))
                         .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.side_tcp = false;
                             studio.side_settings = false;
                             studio.picker = None;
+                            if studio.draft {
+                                studio.sel_device = None;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    div()
+                        .id("rail-tcp")
+                        .size(px(32.))
+                        .rounded(px(8.))
+                        .bg(if self.side_tcp { rgba((theme.ok << 8) | 0x2e) } else { rgb(theme.bg3) })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(rgb(theme.bg3)))
+                        .child(tcp_icon(rgb(if self.side_tcp { theme.ok } else { theme.t2 })))
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.side_tcp = true;
+                            studio.side_settings = false;
+                            studio.picker = None;
+                            studio.nav_hidden = false;
+                            studio.refresh_tcp_hosts(cx);
+                            let viewing_tcp = studio.focused_session().is_some_and(|session| {
+                                studio.bindings.get(&session).is_some_and(|id| {
+                                    studio.settings.devices.iter().any(|device| &device.id == id && device.is_tcp())
+                                })
+                            });
+                            if !viewing_tcp && (studio.draft || studio.focused_session().is_none()) {
+                                studio.draft = true;
+                                if studio.sel_device.as_ref().is_some_and(|id| {
+                                    !studio.settings.devices.iter().any(|device| &device.id == id && device.is_tcp())
+                                }) {
+                                    studio.sel_device = None;
+                                }
+                            }
                             cx.notify();
                         })),
                 ),
         );
+        if self.side_tcp {
+            return side.child(self.sidebar_tcp(theme, cx));
+        }
         if self.side_settings {
             return side.child(self.sidebar_settings(theme, cx));
         }
@@ -1662,9 +2065,9 @@ impl Studio {
         );
         let mut list = div()
             .id("saved-sessions")
-            .flex_1()
-            .min_h(px(0.))
-            .mb(px(8.))
+            .flex_none()
+            .max_h(px(420.))
+            .mb(px(4.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -1673,7 +2076,13 @@ impl Studio {
             .gap(px(4.));
         let mut shown = 0;
         for device in self.settings.devices.clone() {
-            if !query.is_empty() && !device.name.to_lowercase().contains(&query) && !device.port.to_lowercase().contains(&query) {
+            if device.is_tcp() {
+                continue;
+            }
+            if !query.is_empty()
+                && !device.name.to_lowercase().contains(&query)
+                && !device.port.to_lowercase().contains(&query)
+            {
                 continue;
             }
             shown += 1;
@@ -1682,7 +2091,7 @@ impl Studio {
             let armed = matches!(&self.arm_remove, Some((id, at)) if id == &device.id && at.elapsed() < Duration::from_secs(3));
             let click_id = device.id.clone();
             let remove_id = device.id.clone();
-            let sub = format!("{} · {} {}", device.port, device.baud_rate, framing_label(&device));
+            let sub = device_subtitle(&device);
             let tag = device.tag.clone();
             list = list.child(
                 div()
@@ -1728,7 +2137,7 @@ impl Studio {
             );
         }
         if shown == 0 {
-            let empty = if self.settings.devices.is_empty() {
+            let empty = if count == 0 {
                 "暂无保存的会话。在主窗口选好串口参数并连接成功后，会话会自动保存到这里。"
             } else {
                 "没有匹配的设备"
@@ -1781,9 +2190,7 @@ impl Studio {
             );
         }
         body = body.child(commands);
-        body = body.child(
-            div().h(px(1.)).bg(rgba(theme.line)),
-        );
+        body = body.child(div().h(px(1.)).bg(rgba(theme.line)));
         body = body.child(
             div().h(px(44.)).px(px(8.)).flex().items_center().gap(px(4.))
                 .child(
@@ -1831,6 +2238,290 @@ impl Studio {
                 ),
         );
         side.child(body)
+    }
+
+    fn sidebar_tcp(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let query = self.search.read(cx).as_str().to_lowercase();
+        let count = self.settings.devices.iter().filter(|device| device.is_tcp()).count();
+        let mut body = div().flex_1().flex().flex_col().min_w(px(0.));
+        body = body.child(
+            div().px(px(12.)).pt(px(4.)).flex().items_center().gap(px(8.))
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("TCP"))
+                .child(div().px(px(6.)).rounded(px(8.)).bg(rgb(theme.bg3)).text_size(px(11.)).line_height(px(16.)).text_color(rgb(theme.t2)).child(count.to_string()))
+                .child(div().flex_1())
+                .child(
+                    div()
+                        .id("tcp-add")
+                        .size(px(TITLE_CONTROL_SIZE))
+                        .rounded(px(8.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(rgba(theme.line))
+                        .hover(|style| style.bg(rgb(theme.bg3)))
+                        .child(plus_icon(rgb(theme.t1)))
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.start_new_tcp(cx);
+                            cx.notify();
+                        })),
+                ),
+        );
+        body = body.child(
+            div().px(px(12.)).pt(px(10.)).child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(34.))
+                    .child(
+                        text_input("search")
+                            .state(self.search.downgrade())
+                            .placeholder("筛选 TCP 连接")
+                            .placeholder_color(rgb(theme.t3))
+                            .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                            .w_full()
+                            .h(px(34.))
+                            .pl(px(30.))
+                            .pr(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme.bg0))
+                            .border_1()
+                            .border_color(rgba(theme.line))
+                            .font_family("Microsoft YaHei")
+                            .text_size(px(13.))
+                            .line_height(px(16.))
+                            .py(px(7.))
+                            .whitespace(gpui::WhiteSpace::Nowrap)
+                            .overflow_hidden(),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(10.))
+                            .top(px(0.))
+                            .h(px(34.))
+                            .flex()
+                            .items_center()
+                            .child(system_icon("\u{e721}", 12.).text_color(rgb(theme.t3))),
+                    ),
+            ),
+        );
+        body = body.child(
+            div().px(px(12.)).pt(px(12.)).flex().justify_between()
+                .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("已保存连接"))
+                .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child(format!("{count} 个连接"))),
+        );
+        let mut list = div()
+            .id("saved-tcp")
+            .flex_none()
+            .max_h(px(280.))
+            .mb(px(4.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .px(px(8.))
+            .py(px(6.))
+            .gap(px(4.));
+        let mut shown = 0;
+        for device in self.settings.devices.clone() {
+            if !device.is_tcp() {
+                continue;
+            }
+            if !query.is_empty()
+                && !device.name.to_lowercase().contains(&query)
+                && !device.port.to_lowercase().contains(&query)
+                && !device.tcp_host.to_lowercase().contains(&query)
+                && !device.tag.to_lowercase().contains(&query)
+            {
+                continue;
+            }
+            shown += 1;
+            let online = self.is_device_online(&device.id);
+            let selected = self.sel_device.as_deref() == Some(device.id.as_str());
+            let armed = matches!(&self.arm_remove, Some((id, at)) if id == &device.id && at.elapsed() < Duration::from_secs(3));
+            let click_id = device.id.clone();
+            let remove_id = device.id.clone();
+            let sub = device_subtitle(&device);
+            let tag = device.tag.clone();
+            list = list.child(
+                div()
+                    .id(SharedString::from(device.id.clone()))
+                    .flex_none()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .when(selected, |row| row.bg(rgb(theme.bg3)))
+                    .hover(|style| style.bg(rgb(theme.bg2)))
+                    .child(div().size(px(6.)).rounded_full().bg(rgb(if online { theme.ok } else { theme.t3 })))
+                    .child(
+                        div().flex_1().min_w(px(0.)).flex().flex_col()
+                            .child(div().truncate().child(device.name.clone()))
+                            .child(div().truncate().text_size(px(11.)).line_height(px(17.)).text_color(rgb(theme.t3)).child(sub)),
+                    )
+                    .when(!tag.is_empty(), |row| row.child(div().flex_none().text_size(px(10.)).text_color(rgb(theme.t3)).child(tag)))
+                    .on_click(cx.listener(move |studio, _, _, cx| {
+                        studio.open_device(&click_id, false, cx);
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("drop-{remove_id}")))
+                            .px(px(4.))
+                            .text_size(px(if armed { 11. } else { 13. }))
+                            .text_color(rgb(if armed { theme.err } else { theme.t3 }))
+                            .child(if armed { "确认" } else { "×" })
+                            .on_mouse_down(MouseButton::Left, cx.listener(move |studio, _, _, cx| {
+                                studio.remove_device(&remove_id, cx);
+                                cx.stop_propagation();
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        if shown == 0 {
+            let empty = if count == 0 {
+                "暂无 TCP 连接。连接成功后会保存到这里。"
+            } else {
+                "没有匹配的 TCP 连接"
+            };
+            list = list.child(
+                div()
+                    .mx(px(4.))
+                    .mt(px(4.))
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgba(theme.line2))
+                    .border_dashed()
+                    .text_size(px(12.))
+                    .line_height(px(20.))
+                    .text_color(rgb(theme.t3))
+                    .child(empty),
+            );
+        }
+        body = body.child(list);
+        // 主区域已经在显示 TCP 表单时，侧边栏只保留连接列表，避免同一组输入框挂两次。
+        if !self.draft {
+            body = body.child(self.tcp_panel(theme, cx));
+        }
+        body = body.child(div().h(px(1.)).bg(rgba(theme.line)));
+        body = body.child(
+            div().h(px(44.)).px(px(8.)).flex().items_center()
+                .child(
+                    div()
+                        .id("new-tcp")
+                        .flex_1()
+                        .h(px(32.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme.t1))
+                        .hover(|style| style.bg(rgb(theme.bg3)))
+                        .child("+")
+                        .child("新建 TCP")
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.start_new_tcp(cx);
+                            cx.notify();
+                        })),
+                ),
+        );
+        body
+    }
+
+    fn tcp_panel(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let connected = self.tcp_target_connected();
+        let host_label = if self.tcp_role == TcpRole::Client { "主机" } else { "监听地址" };
+        let action = if self.busy {
+            "正在连接…"
+        } else if connected {
+            "断开 TCP"
+        } else if self.tcp_role == TcpRole::Client {
+            "连接"
+        } else {
+            "开始监听"
+        };
+        div()
+            .flex_none()
+            .px(px(12.))
+            .pt(px(6.))
+            .pb(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("TCP 连接"))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(self.tcp_role_button(theme, "TCP Client", TcpRole::Client, cx))
+                    .child(self.tcp_role_button(theme, "TCP Server", TcpRole::Server, cx)),
+            )
+            .child(self.tcp_host_choice(theme, host_label, cx))
+            .child(self.tcp_setup_field(theme, "端口", "tcp-port", self.tcp_port.clone(), "9000"))
+            .child(
+                div()
+                    .id("tcp-connect")
+                    .h(px(32.))
+                    .rounded(px(8.))
+                    .bg(rgb(if self.busy { theme.bg3 } else { theme.acc }))
+                    .text_color(rgb(if self.busy { theme.t2 } else { accent_text(theme) }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(action)
+                    .on_click(cx.listener(|studio, _, _, cx| {
+                        if studio.busy {
+                            return;
+                        }
+                        if studio.tcp_target_connected() {
+                            if let Some(session) = studio.sel_device.clone().and_then(|id| studio.bound_session(&id)) {
+                                studio.disconnect_session(&session);
+                            }
+                        } else {
+                            studio.connect_tcp(cx);
+                        }
+                        cx.notify();
+                    })),
+            )
+    }
+
+    fn tcp_role_button(&self, theme: &Palette, label: &'static str, role: TcpRole, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let on = self.tcp_role == role;
+        div()
+            .id(label)
+            .flex_1()
+            .h(px(28.))
+            .rounded(px(6.))
+            .bg(rgb(if on { theme.acc } else { theme.bg3 }))
+            .text_color(rgb(if on { accent_text(theme) } else { theme.t2 }))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .child(label)
+            .on_click(cx.listener(move |studio, _, _, cx| {
+                studio.tcp_role = role;
+                let current = studio.tcp_host.read(cx).as_str().trim().to_string();
+                if role == TcpRole::Server && (current.is_empty() || current == "127.0.0.1") {
+                    studio.tcp_host.update(cx, |state, cx| state.emplace("0.0.0.0", cx));
+                } else if role == TcpRole::Client && (current.is_empty() || current == "0.0.0.0") {
+                    studio.tcp_host.update(cx, |state, cx| state.emplace("127.0.0.1", cx));
+                }
+                studio.refresh_tcp_hosts(cx);
+                studio.picker = None;
+                cx.notify();
+            }))
     }
 
     fn is_side_connected(&self) -> bool {
@@ -2016,6 +2707,8 @@ impl Studio {
         if self.draft {
             if self.side_settings {
                 column = column.child(self.settings_away(theme, cx));
+            } else if self.side_tcp {
+                column = column.child(self.tcp_setup(theme, cx));
             } else {
                 column = column.child(self.empty_state(theme, cx));
             }
@@ -2102,6 +2795,7 @@ impl Studio {
                             .child("新建串口会话")
                             .on_click(cx.listener(|studio, _, _, cx| {
                                 studio.side_settings = false;
+                                studio.side_tcp = false;
                                 studio.sel_device = None;
                                 studio.draft = true;
                                 studio.picker = None;
@@ -2109,6 +2803,119 @@ impl Studio {
                                 cx.notify();
                             })),
                     ),
+            )
+    }
+
+    fn tcp_setup(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let connected = self.tcp_target_connected();
+        let host_label = if self.tcp_role == TcpRole::Client { "主机" } else { "监听地址" };
+        let action = if self.busy {
+            "正在连接…"
+        } else if connected {
+            "断开 TCP"
+        } else if self.tcp_role == TcpRole::Client {
+            "连接"
+        } else {
+            "开始监听"
+        };
+        let hint = if self.tcp_role == TcpRole::Client {
+            "填写对方主机和端口后点击「连接」。连接成功后，这条 TCP 连接会保存到左侧 TCP 栏。"
+        } else {
+            "填写监听地址和端口后点击「开始监听」。客户端连入后即可收发，断开后会继续等待下一个连接。"
+        };
+        div()
+            .id("tcp-setup")
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .my_auto()
+                    .w_full()
+                    .max_w(px(420.))
+                    .flex_none()
+                    .p(px(20.))
+                    .rounded(px(12.))
+                    .bg(rgb(theme.bg1))
+                    .border_1()
+                    .border_color(rgba(theme.line))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(div().text_size(px(16.)).font_weight(gpui::FontWeight::SEMIBOLD).child(if self.sel_device.is_some() { "TCP 连接" } else { "新建 TCP 连接" }))
+                    .child(div().text_size(px(12.)).line_height(px(20.)).text_color(rgb(theme.t3)).child(hint))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(self.tcp_role_button(theme, "TCP Client", TcpRole::Client, cx))
+                            .child(self.tcp_role_button(theme, "TCP Server", TcpRole::Server, cx)),
+                    )
+                    .child(self.tcp_host_choice(theme, host_label, cx))
+                    .child(self.tcp_setup_field(theme, "端口", "tcp-setup-port", self.tcp_port.clone(), "9000"))
+                    .child(
+                        div()
+                            .id("tcp-setup-connect")
+                            .h(px(40.))
+                            .rounded(px(8.))
+                            .bg(rgb(if self.busy { theme.bg3 } else { theme.acc }))
+                            .text_color(rgb(if self.busy { theme.t2 } else { accent_text(theme) }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .child(action)
+                            .on_click(cx.listener(|studio, _, _, cx| {
+                                if studio.busy {
+                                    return;
+                                }
+                                if studio.tcp_target_connected() {
+                                    if let Some(session) = studio.sel_device.clone().and_then(|id| studio.bound_session(&id)) {
+                                        studio.disconnect_session(&session);
+                                    }
+                                } else {
+                                    studio.connect_tcp(cx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn tcp_setup_field(
+        &self,
+        theme: &Palette,
+        label: &'static str,
+        id: &'static str,
+        state: Entity<EditableTextState>,
+        placeholder: &'static str,
+    ) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child(label))
+            .child(
+                text_input(id)
+                    .state(state.downgrade())
+                    .placeholder(placeholder)
+                    .placeholder_color(rgb(theme.t3))
+                    .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                    .w_full()
+                    .h(px(36.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme.bg0))
+                    .border_1()
+                    .border_color(rgba(theme.line))
+                    .font_family("Microsoft YaHei")
+                    .text_size(px(13.))
+                    .line_height(px(34.))
+                    .whitespace(gpui::WhiteSpace::Nowrap)
+                    .overflow_hidden(),
             )
     }
 
@@ -2376,6 +3183,26 @@ impl Studio {
                     })));
                 }
             }
+            Picker::TcpHost => {
+                if self.tcp_hosts.is_empty() {
+                    list = list.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .text_size(px(12.))
+                            .text_color(rgb(theme.t3))
+                            .child("没有检测到本机地址"),
+                    );
+                }
+                for host in self.tcp_hosts.clone() {
+                    let value = host.clone();
+                    list = list.child(self.option(theme, picker, host, cx.listener(move |studio, _, _, cx| {
+                        studio.tcp_host.update(cx, |state, cx| state.emplace(&value, cx));
+                        studio.picker = None;
+                        cx.notify();
+                    })));
+                }
+            }
             Picker::Font => {
                 for (id, name) in theme::FONTS {
                     let key = (*id).to_string();
@@ -2433,7 +3260,10 @@ impl Studio {
         let dtr = self.form.dtr;
         let rts = self.form.rts;
         let Some(session) = self.focused_session() else { return };
-        let result = self.links.get(&session).map(|link| link.host.signals(dtr, rts));
+        let result = self.links.get(&session).and_then(|link| match &link.host {
+            LinkHost::Serial(_) => Some(link.host.signals(dtr, rts)),
+            LinkHost::Tcp(_) => None,
+        });
         if let Some(result) = result {
             match result {
                 Ok(modem) => self.modem = modem,
@@ -2515,6 +3345,7 @@ impl Studio {
                     studio.sel_device = None;
                     studio.draft = true;
                     studio.side_settings = false;
+                    studio.side_tcp = false;
                     studio.nav_hidden = false;
                 }
             }
@@ -3403,6 +4234,30 @@ fn normalize_parity(value: &str) -> String {
     }
 }
 
+fn device_subtitle(device: &DeviceRecord) -> String {
+    if device.transport == "tcp-server" {
+        format!("TCP Server · {}:{}", device.tcp_host, device.tcp_port)
+    } else if device.transport == "tcp-client" {
+        format!("TCP Client · {}:{}", device.tcp_host, device.tcp_port)
+    } else {
+        format!("{} · {} {}", device.port, device.baud_rate, framing_label(device))
+    }
+}
+
+fn tcp_key(role: TcpRole, host: &str, port: u16) -> String {
+    match role {
+        TcpRole::Client => format!("tcp-client:{host}:{port}"),
+        TcpRole::Server => format!("tcp-server:{host}:{port}"),
+    }
+}
+
+fn tcp_label(role: TcpRole, host: &str, port: u16) -> String {
+    match role {
+        TcpRole::Client => format!("TCP Client {host}:{port}"),
+        TcpRole::Server => format!("TCP Server {host}:{port}"),
+    }
+}
+
 /// 设备条目副标题里的帧格式，例如 8N1 / 8E1 / 7N2。
 fn framing_label(device: &DeviceRecord) -> String {
     let bits = device.data_bits.unwrap_or(8);
@@ -3635,6 +4490,75 @@ fn panel_icon(mark: gpui::Rgba, left: bool, bottom: bool) -> gpui::Div {
     icon
 }
 
+fn detected_tcp_hosts(role: TcpRole) -> Vec<String> {
+    let mut hosts = Vec::new();
+    if role == TcpRole::Server {
+        hosts.push("0.0.0.0".into());
+    }
+    hosts.push("127.0.0.1".into());
+    for ip in local_ipv4_addresses() {
+        if !hosts.iter().any(|host| host == &ip) {
+            hosts.push(ip);
+        }
+    }
+    hosts
+}
+
+fn local_ipv4_addresses() -> Vec<String> {
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16_384u32;
+    let mut buffer = vec![0u8; size as usize];
+    let mut result = unsafe {
+        GetAdaptersAddresses(
+            AF_INET.0 as u32,
+            flags,
+            None,
+            Some(buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+            &mut size,
+        )
+    };
+    if result == 111 {
+        buffer.resize(size as usize, 0);
+        result = unsafe {
+            GetAdaptersAddresses(
+                AF_INET.0 as u32,
+                flags,
+                None,
+                Some(buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut size,
+            )
+        };
+    }
+    if result != 0 {
+        return Vec::new();
+    }
+    let mut found = Vec::new();
+    let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    while !adapter.is_null() {
+        let mut unicast = unsafe { (*adapter).FirstUnicastAddress };
+        while !unicast.is_null() {
+            let sockaddr = unsafe { (*unicast).Address.lpSockaddr };
+            if !sockaddr.is_null() && unsafe { (*sockaddr).sa_family } == AF_INET {
+                let sin = unsafe { &*sockaddr.cast::<SOCKADDR_IN>() };
+                let octets = unsafe { sin.sin_addr.S_un.S_un_b };
+                let ip = format!("{}.{}.{}.{}", octets.s_b1, octets.s_b2, octets.s_b3, octets.s_b4);
+                if ip != "127.0.0.1" && ip != "0.0.0.0" && !found.iter().any(|item| item == &ip) {
+                    found.push(ip);
+                }
+            }
+            unicast = unsafe { (*unicast).Next };
+        }
+        adapter = unsafe { (*adapter).Next };
+    }
+    found
+}
+
 fn picker_key(picker: Picker) -> &'static str {
     match picker {
         Picker::Port => "port",
@@ -3645,6 +4569,7 @@ fn picker_key(picker: Picker) -> &'static str {
         Picker::Flow => "flow",
         Picker::Encoding => "encoding",
         Picker::Font => "font",
+        Picker::TcpHost => "tcp-host",
     }
 }
 
@@ -3669,6 +4594,18 @@ fn pulse_icon(mark: gpui::Rgba) -> gpui::Div {
         .child(div().w(px(2.)).h(px(11.)).rounded_full().bg(mark))
         .child(div().w(px(2.)).h(px(7.)).rounded_full().bg(mark))
         .child(div().w(px(2.)).h(px(9.)).rounded_full().bg(mark))
+}
+
+fn tcp_icon(mark: gpui::Rgba) -> gpui::Div {
+    div()
+        .w(px(16.))
+        .h(px(14.))
+        .relative()
+        .child(div().absolute().left(px(0.)).top(px(3.)).size(px(7.)).rounded(px(2.)).border_1().border_color(mark))
+        .child(div().absolute().right(px(0.)).top(px(3.)).size(px(7.)).rounded(px(2.)).border_1().border_color(mark))
+        .child(div().absolute().left(px(6.)).top(px(6.)).w(px(4.)).h(px(1.)).bg(mark))
+        .child(div().absolute().left(px(2.)).top(px(5.)).size(px(3.)).rounded(px(1.)).bg(mark))
+        .child(div().absolute().right(px(2.)).top(px(5.)).size(px(3.)).rounded(px(1.)).bg(mark))
 }
 
 fn plug_icon(mark: gpui::Rgba) -> gpui::Div {
