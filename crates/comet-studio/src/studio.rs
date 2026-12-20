@@ -382,10 +382,16 @@ impl Studio {
     }
 
     fn quick_rows_from(cx: &mut Context<Self>, commands: &[comet_core::QuickCommand], font_size: f32) -> Vec<QuickRow> {
-        if commands.is_empty() {
+        // 只还原填过指令的行；未填写的空输入框不保留，需要新增时点「添加一行」。
+        let rows: Vec<_> = commands
+            .iter()
+            .filter(|command| quick_cmd_filled(&command.cmd))
+            .map(|command| Self::quick_row(cx, command.id.clone(), &command.cmd, font_size))
+            .collect();
+        if rows.is_empty() {
             return vec![Self::quick_row(cx, "q1".into(), "", font_size)];
         }
-        commands.iter().map(|command| Self::quick_row(cx, command.id.clone(), &command.cmd, font_size)).collect()
+        rows
     }
 
     fn next_quick_id(&self) -> String {
@@ -400,14 +406,18 @@ impl Studio {
     }
 
     fn sync_quick_commands(&mut self, cx: &gpui::App) {
-        self.settings.quick_commands = self.quick_rows.iter().map(|row| {
+        // 只保存已填写指令的行：空输入框不写入配置，下次打开应用时不会再出现。
+        self.settings.quick_commands = self.quick_rows.iter().filter_map(|row| {
             let cmd = quick_logical(row.input.read(cx).as_str());
+            if !quick_cmd_filled(&cmd) {
+                return None;
+            }
             let label = self.settings.quick_commands.iter()
                 .find(|command| command.id == row.id)
                 .map(|command| command.label.clone())
                 .filter(|label| !label.is_empty())
                 .unwrap_or_else(|| cmd.clone());
-            comet_core::QuickCommand { id: row.id.clone(), label, cmd }
+            Some(comet_core::QuickCommand { id: row.id.clone(), label, cmd })
         }).collect();
         self.save();
     }
@@ -512,7 +522,9 @@ impl Studio {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let path = settings_path();
         let store = SettingsStore::load(&path);
-        let settings = store.get();
+        // 启动时清掉配置里遗留的空快捷指令（旧版本会把空输入框一并保存）。
+        let mut settings = store.get();
+        settings.quick_commands.retain(|command| quick_cmd_filled(&command.cmd));
         let load_warning = store.load_warning().unwrap_or_default().to_owned();
         let device_name = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let search = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
@@ -826,7 +838,6 @@ impl Studio {
         }
     }
 
-    /// 下拉列表可选的端口：真实存在的串口，加上仍被会话占用的端口。
     fn refresh_tcp_hosts(&mut self, cx: &mut Context<Self>) {
         self.tcp_hosts = detected_tcp_hosts(self.tcp_role);
         let current = self.tcp_host.read(cx).as_str().trim().to_string();
@@ -880,6 +891,7 @@ impl Studio {
         field.child(anchor)
     }
 
+    /// 下拉列表可选的端口：真实存在的串口，加上仍被会话占用的端口。
     fn port_options(&self) -> Vec<String> {
         let mut ports = self.port_names.clone();
         for link in self.links.values() {
@@ -1696,6 +1708,7 @@ impl Render for Studio {
                 div()
                     .flex()
                     .flex_1()
+                    .items_stretch()
                     .px(px(FRAME_PAD_X))
                     .pt(px(FRAME_PAD_TOP))
                     .pb(px(FRAME_PAD_BOTTOM))
@@ -1917,11 +1930,13 @@ impl Studio {
         let query = self.search.read(cx).as_str().to_lowercase();
         let count = self.settings.devices.iter().filter(|device| !device.is_tcp()).count();
         let devices_on = !self.side_tcp && !self.side_settings;
+        // 高度完全交给父级 flex 拉伸（side_panel 自带 h_full），内部列表 flex_1 滚动、底部按钮贴底。
         let mut side = side_panel(theme, self.side_width());
         // 窄栏：插头打开串口设备，下面的 TCP 按钮单独打开 TCP 连接。
         side = side.child(
             div()
                 .w(px(46.))
+                .h_full()
                 .flex_none()
                 .flex()
                 .flex_col()
@@ -1994,9 +2009,9 @@ impl Studio {
         if self.side_settings {
             return side.child(self.sidebar_settings(theme, cx));
         }
-        let mut body = div().flex_1().flex().flex_col().min_w(px(0.));
+        let mut body = div().flex_1().h_full().min_h(px(0.)).flex().flex_col().min_w(px(0.)).overflow_hidden();
         body = body.child(
-            div().px(px(12.)).pt(px(4.)).flex().items_center().gap(px(8.))
+            div().flex_none().px(px(12.)).pt(px(4.)).flex().items_center().gap(px(8.))
                 .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("设备"))
                 .child(div().px(px(6.)).rounded(px(8.)).bg(rgb(theme.bg3)).text_size(px(11.)).line_height(px(16.)).text_color(rgb(theme.t2)).child(count.to_string()))
                 .child(div().flex_1())
@@ -2020,7 +2035,7 @@ impl Studio {
                 ),
         );
         body = body.child(
-            div().px(px(12.)).pt(px(10.)).child(
+            div().flex_none().px(px(12.)).pt(px(10.)).child(
                 div()
                     .relative()
                     .w_full()
@@ -2059,14 +2074,14 @@ impl Studio {
             ),
         );
         body = body.child(
-            div().px(px(12.)).pt(px(12.)).flex().justify_between()
+            div().flex_none().px(px(12.)).pt(px(12.)).flex().justify_between()
                 .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("已保存会话"))
                 .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child(format!("{count} 个会话"))),
         );
         let mut list = div()
             .id("saved-sessions")
-            .flex_none()
-            .max_h(px(420.))
+            .flex_1()
+            .min_h(px(0.))
             .mb(px(4.))
             .overflow_y_scroll()
             .flex()
@@ -2158,8 +2173,13 @@ impl Studio {
             );
         }
         body = body.child(list);
-        body = body.child(div().mx(px(12.)).h(px(1.)).bg(rgba(theme.line)));
-        body = body.child(
+        let mut footer = div()
+            .flex_none()
+            .bg(rgb(theme.bg1))
+            .flex()
+            .flex_col();
+        footer = footer.child(div().mx(px(12.)).h(px(1.)).bg(rgba(theme.line)));
+        footer = footer.child(
             div().px(px(12.)).pt(px(8.)).flex().justify_between()
                 .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("快捷指令"))
                 .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("点击填入")),
@@ -2189,9 +2209,9 @@ impl Studio {
                     })),
             );
         }
-        body = body.child(commands);
-        body = body.child(div().h(px(1.)).bg(rgba(theme.line)));
-        body = body.child(
+        footer = footer.child(commands);
+        footer = footer.child(div().h(px(1.)).bg(rgba(theme.line)));
+        footer = footer.child(
             div().h(px(44.)).px(px(8.)).flex().items_center().gap(px(4.))
                 .child(
                     div()
@@ -2237,15 +2257,16 @@ impl Studio {
                         })),
                 ),
         );
+        body = body.child(footer);
         side.child(body)
     }
 
     fn sidebar_tcp(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         let query = self.search.read(cx).as_str().to_lowercase();
         let count = self.settings.devices.iter().filter(|device| device.is_tcp()).count();
-        let mut body = div().flex_1().flex().flex_col().min_w(px(0.));
+        let mut body = div().flex_1().h_full().min_h(px(0.)).flex().flex_col().min_w(px(0.)).overflow_hidden();
         body = body.child(
-            div().px(px(12.)).pt(px(4.)).flex().items_center().gap(px(8.))
+            div().flex_none().px(px(12.)).pt(px(4.)).flex().items_center().gap(px(8.))
                 .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("TCP"))
                 .child(div().px(px(6.)).rounded(px(8.)).bg(rgb(theme.bg3)).text_size(px(11.)).line_height(px(16.)).text_color(rgb(theme.t2)).child(count.to_string()))
                 .child(div().flex_1())
@@ -2269,7 +2290,7 @@ impl Studio {
                 ),
         );
         body = body.child(
-            div().px(px(12.)).pt(px(10.)).child(
+            div().flex_none().px(px(12.)).pt(px(10.)).child(
                 div()
                     .relative()
                     .w_full()
@@ -2308,14 +2329,14 @@ impl Studio {
             ),
         );
         body = body.child(
-            div().px(px(12.)).pt(px(12.)).flex().justify_between()
+            div().flex_none().px(px(12.)).pt(px(12.)).flex().justify_between()
                 .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("已保存连接"))
                 .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child(format!("{count} 个连接"))),
         );
         let mut list = div()
             .id("saved-tcp")
-            .flex_none()
-            .max_h(px(280.))
+            .flex_1()
+            .min_h(px(0.))
             .mb(px(4.))
             .overflow_y_scroll()
             .flex()
@@ -2405,12 +2426,17 @@ impl Studio {
             );
         }
         body = body.child(list);
+        let mut footer = div()
+            .flex_none()
+            .bg(rgb(theme.bg1))
+            .flex()
+            .flex_col();
         // 主区域已经在显示 TCP 表单时，侧边栏只保留连接列表，避免同一组输入框挂两次。
         if !self.draft {
-            body = body.child(self.tcp_panel(theme, cx));
+            footer = footer.child(self.tcp_panel(theme, cx));
         }
-        body = body.child(div().h(px(1.)).bg(rgba(theme.line)));
-        body = body.child(
+        footer = footer.child(div().h(px(1.)).bg(rgba(theme.line)));
+        footer = footer.child(
             div().h(px(44.)).px(px(8.)).flex().items_center()
                 .child(
                     div()
@@ -2434,6 +2460,7 @@ impl Studio {
                         })),
                 ),
         );
+        body = body.child(footer);
         body
     }
 
@@ -2546,7 +2573,7 @@ impl Studio {
             self.form.path.clone()
         };
         let connected = self.is_side_connected();
-        let mut body = div().flex_1().flex().flex_col().min_w(px(0.));
+        let mut body = div().flex_1().min_h(px(0.)).flex().flex_col().min_w(px(0.));
         body = body.child(
             // 标题与下方表单左对齐（同为 12px 左边距）；返回设备由左侧插头按钮完成。
             div().pl(px(12.)).pr(px(12.)).pt(px(8.)).pb(px(6.)).flex().items_center().gap(px(6.))
@@ -2907,13 +2934,15 @@ impl Studio {
                     .w_full()
                     .h(px(36.))
                     .px(px(10.))
+                    .py(px(9.))
                     .rounded(px(6.))
                     .bg(rgb(theme.bg0))
                     .border_1()
                     .border_color(rgba(theme.line))
                     .font_family("Microsoft YaHei")
                     .text_size(px(13.))
-                    .line_height(px(34.))
+                    .line_height(px(16.))
+                    .caret_h(px(13.))
                     .whitespace(gpui::WhiteSpace::Nowrap)
                     .overflow_hidden(),
             )
@@ -4448,12 +4477,16 @@ fn system_icon(glyph: &'static str, size: f32) -> gpui::Div {
 fn side_panel(theme: &Palette, width: f32) -> gpui::Div {
     div()
         .w(px(width))
+        .h_full()
+        .relative()
+        .min_h(px(0.))
         .flex_none()
         .flex()
         .bg(rgb(theme.bg1))
         .border_1()
         .border_color(rgba(theme.line))
         .rounded(px(10.))
+        .overflow_hidden()
 }
 
 fn title_button(id: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -4656,6 +4689,11 @@ fn quick_logical(text: &str) -> String {
     text.chars().filter(|ch| *ch != '\n' && *ch != '\r').collect()
 }
 
+/// 快捷指令是否真正填了内容：只有换行或空白符的空框不算。
+fn quick_cmd_filled(cmd: &str) -> bool {
+    !quick_logical(cmd).trim().is_empty()
+}
+
 fn wrap_quick_command(window: &Window, text: &str, font: &str, font_size: f32) -> String {
     const WIDTH: f32 = QUICK_FIELD_WIDTH - 20. - 2.;
     let mut style = window.text_style();
@@ -4695,7 +4733,15 @@ fn settings_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{quick_logical, Filters, LogDir, LogSelection, SessionStore, TextPoint};
+    use super::{quick_cmd_filled, quick_logical, Filters, LogDir, LogSelection, SessionStore, TextPoint};
+
+    #[test]
+    fn blank_quick_commands_are_dropped() {
+        assert!(!quick_cmd_filled(""));
+        assert!(!quick_cmd_filled("  \n\r\t "));
+        assert!(quick_cmd_filled("pat,1,1"));
+        assert!(quick_cmd_filled("AT+RST\n"));
+    }
 
     #[test]
     fn reverse_selection_copies_visible_utf8_and_preserves_blank_lines() {
