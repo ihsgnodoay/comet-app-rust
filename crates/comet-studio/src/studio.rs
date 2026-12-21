@@ -1550,13 +1550,20 @@ impl Studio {
     fn split(&mut self, session: String, direction: SplitDirection, cx: &mut Context<Self>) {
         let new_id = self.next_pane;
         self.next_pane += 1;
-        let source = self.layout.pane_of_session(&session).unwrap_or(self.focused);
+        // 优先以当前聚焦且正显示该会话的窗格为分栏源；否则找显示该会话的第一个窗格。
+        let focused_same = self.layout.session_of(self.focused).flatten().as_deref() == Some(session.as_str());
+        let source = if focused_same {
+            self.focused
+        } else {
+            self.layout.pane_of_session(&session).unwrap_or(self.focused)
+        };
         self.layout = self.layout.split(source, direction, new_id, &session);
-        let base = self.panes.get(&self.focused).cloned_filters();
+        let base = self.panes.get(&source).cloned_filters();
         self.panes.insert(new_id, base);
         self.sends.insert(new_id, Self::pane_send(cx));
         self.focused = new_id;
         self.menu = None;
+        self.log_sel = None;
         self.draft = false;
     }
 
@@ -2754,7 +2761,7 @@ impl Studio {
                 .rounded(px(10.))
                 .overflow_hidden()
                 .child(self.log_or_hex(theme, self.focused, cx).flex_1())
-                .child(self.card_actions(theme, cx));
+                .child(self.card_actions(self.focused, theme, cx));
             column = column.child(card);
             if !self.send_hidden {
                 column = column.child(self.sendbar(theme, self.focused, cx));
@@ -3353,18 +3360,25 @@ impl Studio {
         filters
     }
 
-    fn action_buttons(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let pane = self.focused;
+    fn action_buttons(&self, pane: u64, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         // 与标题栏右侧按钮组一致：按钮 32px、间距 4px。
         let mut actions = div().flex().flex_none().items_center().gap(px(4.));
-        actions = actions.child(self.action_button(SharedString::from(format!("copy-{pane}")), theme, ActionIcon::Copy, "复制日志", cx.listener(|studio, _, _, cx| { studio.copy_log(cx); })));
-        actions = actions.child(self.action_button(SharedString::from(format!("export-{pane}")), theme, ActionIcon::Export, "导出日志", cx.listener(|studio, _, _, cx| { studio.export_log(cx); })));
-        actions = actions.child(self.action_button(SharedString::from(format!("clear-{pane}")), theme, ActionIcon::Clear, "清空日志", cx.listener(|studio, _, _, cx| {
-            if let Some(session) = studio.focused_session() { studio.sessions.clear(&session); }
+        actions = actions.child(self.action_button(SharedString::from(format!("copy-{pane}")), theme, ActionIcon::Copy, "复制日志", cx.listener(move |studio, _, _, cx| {
+            studio.focused = pane;
+            studio.copy_log(cx);
+        })));
+        actions = actions.child(self.action_button(SharedString::from(format!("export-{pane}")), theme, ActionIcon::Export, "导出日志", cx.listener(move |studio, _, _, cx| {
+            studio.focused = pane;
+            studio.export_log(cx);
+        })));
+        actions = actions.child(self.action_button(SharedString::from(format!("clear-{pane}")), theme, ActionIcon::Clear, "清空日志", cx.listener(move |studio, _, _, cx| {
+            studio.focused = pane;
+            if let Some(session) = studio.layout.session_of(pane).flatten() { studio.sessions.clear(&session); }
             cx.notify();
         })));
-        let connected = studio_connected(self);
-        actions = actions.child(self.action_button(SharedString::from(format!("link-{pane}")), theme, if connected { ActionIcon::Power } else { ActionIcon::Sliders }, if connected { "断开连接" } else { "连接设置" }, cx.listener(|studio, _, _, cx| {
+        let connected = self.layout.session_of(pane).flatten().is_some_and(|id| self.links.contains_key(&id));
+        actions = actions.child(self.action_button(SharedString::from(format!("link-{pane}")), theme, if connected { ActionIcon::Power } else { ActionIcon::Sliders }, if connected { "断开连接" } else { "连接设置" }, cx.listener(move |studio, _, _, cx| {
+            studio.focused = pane;
             if studio.focused_session().is_some_and(|id| studio.links.contains_key(&id)) {
                 studio.disconnect_focused();
             } else if let Some(session) = studio.focused_session() {
@@ -3384,7 +3398,7 @@ impl Studio {
     }
 
     /// 打印框右下角的操作按钮行：标签已移到标题栏，卡片内只保留操作图标。
-    fn card_actions(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+    fn card_actions(&self, pane: u64, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex()
             .flex_none()
@@ -3396,7 +3410,7 @@ impl Studio {
             // 放在卡片底部：按钮 32px + 上 4px / 下 8px 边距。
             .pt(px(4.))
             .pb(px(8.))
-            .child(self.action_buttons(theme, cx))
+            .child(self.action_buttons(pane, theme, cx))
     }
 
     fn seg(&self, id: impl Into<gpui::ElementId>, theme: &Palette, label: &'static str, on: bool, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
@@ -3793,13 +3807,15 @@ impl Studio {
         match node {
             Layout::Pane { id, session_id } => self.pane_card(*id, session_id.clone(), theme, cx),
             Layout::Split { axis, children } => {
-                let mut group = div().id("split-group").flex().flex_1().gap(px(PANEL_GAP));
+                // 每个分栏容器用其窗格集合生成唯一 id，避免嵌套分栏时状态 id 冲突。
+                let key: Vec<u64> = node.panes().into_iter().map(|(id, _)| id).collect();
+                let mut group = div().id(SharedString::from(format!("split-{key:?}"))).flex().flex_1().min_w(px(0.)).min_h(px(0.)).gap(px(PANEL_GAP));
                 if *axis == Axis::Vertical {
                     group = group.flex_col();
                 }
                 let children = children.clone();
                 for child in children {
-                    group = group.child(self.render_node(&child, theme, window, cx).flex_1().min_h(px(0.)));
+                    group = group.child(self.render_node(&child, theme, window, cx).flex_1().min_w(px(0.)).min_h(px(0.)));
                 }
                 group
             }
@@ -3848,8 +3864,8 @@ impl Studio {
                     ),
             )
             .child(self.log_or_hex(theme, id, cx).flex_1())
-            .child(self.card_actions(theme, cx))
-            .child(self.sendbar(theme, id, cx))
+            .child(self.card_actions(id, theme, cx))
+            .when(!self.send_hidden, |card| card.child(self.sendbar(theme, id, cx)))
     }
 
     fn inspector(&mut self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -4135,7 +4151,10 @@ impl Studio {
             .border_1()
             .border_color(rgba(theme.line2))
             .rounded(px(7.))
-            .shadow(vec![gpui::BoxShadow::new(px(0.), px(10.), rgba(0x00000066)).blur_radius(px(30.))]);
+            .shadow(vec![gpui::BoxShadow::new(px(0.), px(10.), rgba(0x00000066)).blur_radius(px(30.))])
+            // 菜单自身吞掉左键按下：根节点的 on_mouse_down 会清空菜单，
+            // 若冒泡上去菜单在 mouse up 之前就消失，on_click 永远不触发。
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         for (label, direction) in [("向上分栏", SplitDirection::Up), ("向下分栏", SplitDirection::Down), ("向左分栏", SplitDirection::Left), ("向右分栏", SplitDirection::Right)] {
             let session = session.clone();
             menu = menu.child(
@@ -4147,6 +4166,7 @@ impl Studio {
                     .hover(|style| style.bg(rgb(theme.bg3)))
                     .child(label)
                     .id(SharedString::from(label))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |studio, _, _, cx| {
                         studio.split(session.clone(), direction, cx);
                         cx.notify();
