@@ -30,12 +30,15 @@ const FRAME_PAD_X: f32 = 1.;
 const FRAME_PAD_TOP: f32 = 4.;
 // 卡片栏到窗口底边框的距离。
 const FRAME_PAD_BOTTOM: f32 = 1.;
-const SIDE_PANEL_WIDTH: f32 = 268.;
-// 快捷指令输入框宽度：面板宽减去左右边框和列表内边距。
-const QUICK_FIELD_WIDTH: f32 = SIDE_PANEL_WIDTH - 2. - 24.;
+// 快捷指令行右侧的发送图标按钮尺寸与行内间距。
+const QUICK_SEND_BUTTON: f32 = 32.;
+const QUICK_ROW_GAP: f32 = 6.;
 // 左侧卡片栏拖动调宽的上下限：最窄 268px（与默认宽度一致），最宽 420px。
 const SIDE_MIN_WIDTH: f32 = 268.;
 const SIDE_MAX_WIDTH: f32 = 420.;
+// 右侧卡片栏（快捷指令 / 检查器）拖动调宽上下限，与左侧一致。
+const RIGHT_MIN_WIDTH: f32 = 268.;
+const RIGHT_MAX_WIDTH: f32 = 420.;
 // 优先压缩状态点和关闭按钮两侧的留白，再截断会话名。
 const TAB_ICON_SHRINK: f32 = 100.;
 const TAB_COLORS: &[u32] = &[
@@ -211,6 +214,8 @@ pub struct Studio {
     side_tcp: bool,
     /// 左侧卡片栏拖动调宽中：记录按下时的指针 x 与起始宽度。
     side_drag: Option<(f32, f32)>,
+    /// 右侧卡片栏拖动调宽中：记录按下时的指针 x 与起始宽度。
+    right_drag: Option<(f32, f32)>,
     /// 删除已连接设备时的二次确认（设备 id + 首次点击时间）。
     arm_remove: Option<(String, Instant)>,
     order: Vec<String>,
@@ -431,9 +436,10 @@ impl Studio {
     fn reflow_quick_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let font = theme::font_family(&self.settings.font);
         let font_size = self.settings.font_size as f32;
+        let width = self.quick_field_width();
         let inputs: Vec<_> = self.quick_rows.iter().map(|row| row.input.clone()).collect();
         for input in inputs {
-            let wrapped = wrap_quick_command(window, &quick_logical(input.read(cx).as_str()), font, font_size);
+            let wrapped = wrap_quick_command(window, &quick_logical(input.read(cx).as_str()), font, font_size, width);
             if input.read(cx).as_str() == wrapped {
                 continue;
             }
@@ -447,6 +453,8 @@ impl Studio {
     }
 
     fn quick_panel(&self, theme: &Palette, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let panel_width = self.right_width();
+        let field_width = self.quick_field_width();
         let mut list = div()
             .id("quick-command-list")
             .flex_1()
@@ -461,32 +469,67 @@ impl Studio {
         let font_size = self.settings.font_size as f32;
         let line_height = (font_size * 1.5).max(20.);
         for (index, row) in self.quick_rows.iter().enumerate() {
-            let wrapped = wrap_quick_command(window, &quick_logical(row.input.read(cx).as_str()), font, font_size);
+            let wrapped = wrap_quick_command(window, &quick_logical(row.input.read(cx).as_str()), font, font_size, field_width);
             let lines = wrapped.split('\n').count().max(1) as f32;
             let height = (18. + lines * line_height).max(36.);
+            let has_cmd = quick_cmd_filled(row.input.read(cx).as_str());
+            let input = row.input.clone();
+            let send_btn = div()
+                .id(SharedString::from(format!("quick-send-{}", row.id)))
+                .size(px(QUICK_SEND_BUTTON))
+                .flex_none()
+                .rounded(px(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .bg(rgb(theme.bg2))
+                .border_1()
+                .border_color(rgba(theme.line))
+                .text_color(rgb(if has_cmd { theme.acc } else { theme.t3 }))
+                .hover(|style| style.bg(rgb(theme.bg3)).border_color(rgba(theme.line2)).text_color(rgb(theme.t1)))
+                .child(system_icon("\u{E724}", 14.))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |studio, _, _, cx| {
+                    let cmd = quick_logical(input.read(cx).as_str());
+                    if quick_cmd_filled(&cmd) {
+                        studio.send_text(&cmd);
+                    } else {
+                        studio.toast = "快捷指令为空".into();
+                    }
+                    cx.notify();
+                }));
             list = list.child(
-                text_area(("quick-cmd", index))
-                    .state(row.input.downgrade())
-                    .placeholder("输入指令")
-                    .placeholder_color(rgb(theme.t3))
-                    .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
-                    // 固定宽度，避免滚动列表按最小内容宽度测量时把中文收成竖排。
-                    .w(px(QUICK_FIELD_WIDTH))
-                    .flex_none()
-                    .h(px(height))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .bg(rgb(theme.bg0))
-                    .border_1()
-                    .border_color(rgba(theme.line))
-                    .font_family(font)
-                    .text_size(px(font_size))
-                    .line_height(px(line_height))
-                    .py(px(8.))
-                    .whitespace(gpui::WhiteSpace::Normal),
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(QUICK_ROW_GAP))
+                    .child(
+                        text_area(("quick-cmd", index))
+                            .state(row.input.downgrade())
+                            .placeholder("输入指令")
+                            .placeholder_color(rgb(theme.t3))
+                            .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                            // 固定宽度，避免滚动列表按最小内容宽度测量时把中文收成竖排。
+                            .w(px(field_width))
+                            .flex_none()
+                            .h(px(height))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgb(theme.bg0))
+                            .border_1()
+                            .border_color(rgba(theme.line))
+                            .font_family(font)
+                            .text_size(px(font_size))
+                            .line_height(px(line_height))
+                            .py(px(8.))
+                            .whitespace(gpui::WhiteSpace::Normal),
+                    )
+                    .child(send_btn),
             );
         }
-        side_panel(theme, SIDE_PANEL_WIDTH)
+        side_panel(theme, panel_width)
             .id("quick-panel")
             .flex_col()
             .child(
@@ -583,6 +626,7 @@ impl Studio {
             side_settings: false,
             side_tcp: false,
             side_drag: None,
+            right_drag: None,
             arm_remove: None,
             order: Vec::new(),
             tab_scroll: ScrollHandle::new(),
@@ -1419,11 +1463,57 @@ impl Studio {
         self.settings.side_width.clamp(SIDE_MIN_WIDTH, SIDE_MAX_WIDTH)
     }
 
+    /// 右侧卡片栏当前宽度（快捷指令 / 检查器，限制在上下限之间）。
+    fn right_width(&self) -> f32 {
+        self.settings.right_width.clamp(RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH)
+    }
+
+    /// 快捷指令输入框宽度：面板宽减去左右边框、列表内边距、发送按钮和行内间距。
+    fn quick_field_width(&self) -> f32 {
+        (self.right_width() - 2. - 24. - QUICK_SEND_BUTTON - QUICK_ROW_GAP).max(80.)
+    }
+
     fn finish_side_drag(&mut self) {
         if self.side_drag.take().is_some() {
             self.settings.side_width = self.side_width();
             self.save();
         }
+    }
+
+    fn finish_right_drag(&mut self) {
+        if self.right_drag.take().is_some() {
+            self.settings.right_width = self.right_width();
+            self.save();
+        }
+    }
+
+    /// 主区域与右侧边栏之间的拖动条：左右拖动调整右侧卡片栏宽度。
+    fn right_resizer(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let active = self.right_drag.is_some();
+        let acc = theme.acc;
+        div()
+            .id("right-resizer")
+            .w(px(SIDE_GAP))
+            .h_full()
+            .flex_none()
+            .flex()
+            .justify_center()
+            .cursor_col_resize()
+            .hover(move |style| style.bg(rgba((acc << 8) | 0x22)))
+            .child(
+                div()
+                    .w(px(2.))
+                    .h_full()
+                    .rounded(px(1.))
+                    .bg(if active { rgb(theme.acc) } else { rgba(0x00000000) }),
+            )
+            .on_mouse_down(MouseButton::Left, cx.listener(|studio, event: &gpui::MouseDownEvent, _, cx| {
+                studio.right_drag = Some((event.position.x.as_f32(), studio.right_width()));
+                studio.picker = None;
+                studio.menu = None;
+                cx.stop_propagation();
+                cx.notify();
+            }))
     }
 
     /// 侧边栏与主区域之间的拖动条：左右拖动调整左侧卡片栏宽度。
@@ -1511,21 +1601,26 @@ impl Studio {
     }
 
     fn send_focused(&mut self, cx: &mut Context<Self>) {
+        let Some(send) = self.sends.get(&self.focused) else { return };
+        let text = send.input.read(cx).as_str().to_string();
+        self.send_text(&text);
+    }
+
+    /// 把一段文本按当前发送选项（HEX / 换行 / 回显）发到聚焦窗格的会话。
+    fn send_text(&mut self, text: &str) {
         let Some(session) = self.focused_session() else {
             self.toast = "还没有会话".into();
             return;
         };
-        let Some(send) = self.sends.get(&self.focused) else { return };
-        let text = send.input.read(cx).as_str().to_string();
         let opts = self.settings.send_opts.clone();
         let bytes = if opts.hex {
-            let Some(bytes) = normalize_hex(&text) else {
+            let Some(bytes) = normalize_hex(text) else {
                 self.toast = "HEX 格式不正确".into();
                 return;
             };
             bytes
         } else {
-            let mut bytes = text.into_bytes();
+            let mut bytes = text.as_bytes().to_vec();
             if opts.crlf {
                 bytes.extend_from_slice(b"\r\n");
             }
@@ -1691,22 +1786,46 @@ impl Render for Studio {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(|studio, event: &gpui::MouseMoveEvent, _, cx| {
-                let Some((start_x, start_w)) = studio.side_drag else { return };
-                if event.pressed_button != Some(MouseButton::Left) {
-                    studio.finish_side_drag();
-                    cx.notify();
-                    return;
+                let pressed = event.pressed_button == Some(MouseButton::Left);
+                if let Some((start_x, start_w)) = studio.side_drag {
+                    if !pressed {
+                        studio.finish_side_drag();
+                        cx.notify();
+                    } else {
+                        let width = (start_w + (event.position.x.as_f32() - start_x))
+                            .clamp(SIDE_MIN_WIDTH, SIDE_MAX_WIDTH);
+                        if (width - studio.settings.side_width).abs() > 0.25 {
+                            studio.settings.side_width = width;
+                            cx.notify();
+                        }
+                    }
                 }
-                let width = (start_w + (event.position.x.as_f32() - start_x))
-                    .clamp(SIDE_MIN_WIDTH, SIDE_MAX_WIDTH);
-                if (width - studio.settings.side_width).abs() > 0.25 {
-                    studio.settings.side_width = width;
-                    cx.notify();
+                if let Some((start_x, start_w)) = studio.right_drag {
+                    if !pressed {
+                        studio.finish_right_drag();
+                        cx.notify();
+                    } else {
+                        // 拖动条在右侧边栏左边：指针向左移，面板变宽。
+                        let width = (start_w - (event.position.x.as_f32() - start_x))
+                            .clamp(RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH);
+                        if (width - studio.settings.right_width).abs() > 0.25 {
+                            studio.settings.right_width = width;
+                            cx.notify();
+                        }
+                    }
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|studio, _, _, cx| {
+                let mut changed = false;
                 if studio.side_drag.is_some() {
                     studio.finish_side_drag();
+                    changed = true;
+                }
+                if studio.right_drag.is_some() {
+                    studio.finish_right_drag();
+                    changed = true;
+                }
+                if changed {
                     cx.notify();
                 }
             }))
@@ -1726,10 +1845,12 @@ impl Render for Studio {
                     })
                     .child(self.main_column(theme, multi, window, cx))
                     .when(self.quick_open, |row| {
-                        row.child(self.quick_panel(theme, window, cx).ml(px(SIDE_GAP)))
+                        row.child(self.right_resizer(theme, cx))
+                            .child(self.quick_panel(theme, window, cx))
                     })
                     .when(!self.quick_open && !self.insp_hidden, |row| {
-                        row.child(self.inspector(theme, cx).ml(px(SIDE_GAP)))
+                        row.child(self.right_resizer(theme, cx))
+                            .child(self.inspector(theme, cx))
                     }),
             )
             .children(self.menu.as_ref().map(|(x, y, session)| self.context_menu(theme, *x, *y, session.clone(), cx)))
@@ -3883,7 +4004,7 @@ impl Studio {
         } else {
             content.child(self.inspector_overview(theme))
         };
-        side_panel(theme, SIDE_PANEL_WIDTH)
+        side_panel(theme, self.right_width())
             .id("inspector")
             .flex_col()
             .child(self.inspector_tabs(theme, cx))
@@ -4714,8 +4835,8 @@ fn quick_cmd_filled(cmd: &str) -> bool {
     !quick_logical(cmd).trim().is_empty()
 }
 
-fn wrap_quick_command(window: &Window, text: &str, font: &str, font_size: f32) -> String {
-    const WIDTH: f32 = QUICK_FIELD_WIDTH - 20. - 2.;
+fn wrap_quick_command(window: &Window, text: &str, font: &str, font_size: f32, field_width: f32) -> String {
+    let width_limit = field_width - 20. - 2.;
     let mut style = window.text_style();
     style.font_family = font.to_owned().into();
     style.font_size = px(font_size).into();
@@ -4726,7 +4847,7 @@ fn wrap_quick_command(window: &Window, text: &str, font: &str, font_size: f32) -
         next.push(ch);
         let run = style.to_run(next.len());
         let width = window.text_system().shape_line(next.clone().into(), px(font_size), &[run]).width;
-        if !line.is_empty() && width.as_f32() > WIDTH {
+        if !line.is_empty() && width.as_f32() > width_limit {
             if !out.is_empty() {
                 out.push('\n');
             }
