@@ -6,6 +6,7 @@ mod ports;
 mod session;
 mod settings;
 mod text;
+mod time;
 
 pub use frame::{build_frame, crc8, Frame, FrameParser, ParseEvent};
 pub use layout::{Axis, Layout, SplitDirection};
@@ -16,6 +17,7 @@ pub use settings::{
     Settings, SettingsStore, DEFAULT_SETTINGS, SETTINGS_VERSION,
 };
 pub use text::SerialText;
+pub use time::local_stamp;
 
 #[cfg(test)]
 mod smoke;

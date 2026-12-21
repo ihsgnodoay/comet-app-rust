@@ -109,16 +109,7 @@ fn now_ms() -> u64 {
 }
 
 fn stamp() -> String {
-    let millis = now_ms();
-    let ms = millis % 1000;
-    let secs = (millis / 1000) % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}.{:03}",
-        secs / 3600,
-        (secs % 3600) / 60,
-        secs % 60,
-        ms
-    )
+    crate::local_stamp()
 }
 
 pub struct SessionStore {

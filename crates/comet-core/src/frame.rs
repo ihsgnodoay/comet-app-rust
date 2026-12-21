@@ -64,16 +64,7 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 fn now_stamp() -> String {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    let ms = (millis % 1000) as u32;
-    let secs = (millis / 1000) % 86_400;
-    let hour = secs / 3600;
-    let minute = (secs % 3600) / 60;
-    let second = secs % 60;
-    format!("{hour:02}:{minute:02}:{second:02}.{ms:03}")
+    crate::local_stamp()
 }
 
 fn decode_fields(type_id: u8, seq: u8, payload: [u8; 4]) -> BTreeMap<String, String> {

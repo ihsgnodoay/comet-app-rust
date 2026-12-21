@@ -986,6 +986,7 @@ version = "0.1.0"
 dependencies = [
  "comet-core",
  "comet-serial",
+ "embed-resource",
  "gpui-ce",
  "gpui_ce_elements",
  "gpui_ce_platform",

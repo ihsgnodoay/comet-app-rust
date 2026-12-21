@@ -2306,39 +2306,8 @@ impl Studio {
             .bg(rgb(theme.bg1))
             .flex()
             .flex_col();
+        // 快捷指令已只在右侧卡片栏展示，左侧底部只保留「刷新端口 / 新建会话」。
         footer = footer.child(div().mx(px(12.)).h(px(1.)).bg(rgba(theme.line)));
-        footer = footer.child(
-            div().px(px(12.)).pt(px(8.)).flex().justify_between()
-                .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("快捷指令"))
-                .child(div().text_size(px(11.)).text_color(rgb(theme.t3)).child("点击填入")),
-        );
-        let mut commands = div().px(px(8.)).py(px(4.)).flex().flex_col();
-        for command in self.settings.quick_commands.clone() {
-            if command.cmd.trim().is_empty() {
-                continue;
-            }
-            let cmd = quick_logical(&command.cmd);
-            commands = commands.child(
-                div()
-                    .id(SharedString::from(format!("quick-{}", command.id)))
-                    .px(px(8.))
-                    .py(px(5.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(theme.bg2)))
-                    .child(system_icon("\u{e945}", 12.).text_color(rgb(theme.t3)))
-                    .child(div().min_w(px(0.)).truncate().text_size(px(12.)).child(command.cmd.clone()))
-                    .on_click(cx.listener(move |studio, _, _, cx| {
-                        studio.fill_send(&cmd, cx);
-                        cx.notify();
-                    })),
-            );
-        }
-        footer = footer.child(commands);
-        footer = footer.child(div().h(px(1.)).bg(rgba(theme.line)));
         footer = footer.child(
             div().h(px(44.)).px(px(8.)).flex().items_center().gap(px(4.))
                 .child(
@@ -2807,16 +2776,6 @@ impl Studio {
                 })),
         );
         body.child(form)
-    }
-
-    fn fill_send(&mut self, text: &str, cx: &mut Context<Self>) {
-        let Some(send) = self.sends.get(&self.focused).map(|send| send.input.clone()) else {
-            self.toast = "还没有发送框".into();
-            return;
-        };
-        let text = text.to_string();
-        send.update(cx, |state, cx| state.emplace(&text, cx));
-        self.toast = "已填入发送框".into();
     }
 
     fn theme_cards(&self, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
