@@ -4741,14 +4741,17 @@ fn tcp_icon(mark: gpui::Rgba) -> gpui::Svg {
     svg().data(TCP_ICON_SVG).size(px(16.)).text_color(mark)
 }
 
-fn plug_icon(mark: gpui::Rgba) -> gpui::Div {
-    div()
-        .size(px(14.))
-        .relative()
-        .child(div().absolute().left(px(3.)).top(px(4.)).w(px(8.)).h(px(6.)).rounded(px(2.)).border_1().border_color(mark))
-        .child(div().absolute().left(px(5.)).top(px(1.)).w(px(1.)).h(px(4.)).bg(mark))
-        .child(div().absolute().left(px(8.)).top(px(1.)).w(px(1.)).h(px(4.)).bg(mark))
-        .child(div().absolute().left(px(6.)).top(px(9.)).w(px(2.)).h(px(4.)).rounded(px(1.)).bg(mark))
+// Solid rounded plug glyph matching TCP_ICON_SVG (20x20 grid matches 16px @ 1.25x DPI).
+const PLUG_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" fill="none">
+  <rect x="6" y="2" width="2" height="5" rx="1" fill="#000"/>
+  <rect x="12" y="2" width="2" height="5" rx="1" fill="#000"/>
+  <rect x="3" y="6" width="14" height="2" rx="1" fill="#000"/>
+  <path d="M5 7h10v3a4 4 0 0 1-4 4H9a4 4 0 0 1-4-4V7Z" fill="#000"/>
+  <rect x="9" y="13" width="2" height="5" rx="1" fill="#000"/>
+</svg>"##;
+
+fn plug_icon(mark: gpui::Rgba) -> gpui::Svg {
+    svg().data(PLUG_ICON_SVG).size(px(16.)).text_color(mark)
 }
 
 fn plus_icon(mark: gpui::Rgba) -> gpui::Div {
