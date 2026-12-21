@@ -11,7 +11,7 @@ use comet_core::{
 };
 use comet_serial::{serial_ports, Modem, Reply, SerialHost, TcpConfig, TcpEvent, TcpHost, TcpRole};
 use gpui::{
-    deferred, div, list, prelude::*, px, rgb, rgba, ClipboardItem,
+    deferred, div, list, prelude::*, px, rgb, rgba, svg, ClipboardItem,
     Context, Entity, FocusHandle, ListAlignment, ListState, MouseButton, ScrollHandle, SharedString, Window,
     WindowControlArea,
 };
@@ -4729,16 +4729,16 @@ fn pulse_icon(mark: gpui::Rgba) -> gpui::Div {
         .child(div().w(px(2.)).h(px(9.)).rounded_full().bg(mark))
 }
 
-fn tcp_icon(mark: gpui::Rgba) -> gpui::Div {
-    div()
-        .w(px(16.))
-        .h(px(14.))
-        .relative()
-        .child(div().absolute().left(px(0.)).top(px(3.)).size(px(7.)).rounded(px(2.)).border_1().border_color(mark))
-        .child(div().absolute().right(px(0.)).top(px(3.)).size(px(7.)).rounded(px(2.)).border_1().border_color(mark))
-        .child(div().absolute().left(px(6.)).top(px(6.)).w(px(4.)).h(px(1.)).bg(mark))
-        .child(div().absolute().left(px(2.)).top(px(5.)).size(px(3.)).rounded(px(1.)).bg(mark))
-        .child(div().absolute().right(px(2.)).top(px(5.)).size(px(3.)).rounded(px(1.)).bg(mark))
+// Solid rounded TCP Client/Server network glyph (20x20 grid matches 16px @ 1.25x DPI).
+const TCP_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" fill="none">
+  <path d="M9 6h2v3h3.2A1.8 1.8 0 0 1 16 10.8V14h-2v-3H6v3H4v-3.2A1.8 1.8 0 0 1 5.8 9H9V6Z" fill="#000"/>
+  <rect x="6" y="2" width="8" height="5" rx="1.6" fill="#000"/>
+  <rect x="2" y="13" width="6" height="5" rx="1.6" fill="#000"/>
+  <rect x="12" y="13" width="6" height="5" rx="1.6" fill="#000"/>
+</svg>"##;
+
+fn tcp_icon(mark: gpui::Rgba) -> gpui::Svg {
+    svg().data(TCP_ICON_SVG).size(px(16.)).text_color(mark)
 }
 
 fn plug_icon(mark: gpui::Rgba) -> gpui::Div {
