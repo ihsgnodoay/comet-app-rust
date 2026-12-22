@@ -233,7 +233,7 @@ pub struct Studio {
     insp_hidden: bool,
     send_hidden: bool,
     quick_open: bool,
-    quick_add_center: Rc<Cell<Option<gpui::Pixels>>>,
+    quick_add_anchor: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     quick_rows: Vec<QuickRow>,
     quick_reflowing: bool,
     themes_open: bool,
@@ -552,34 +552,25 @@ impl Studio {
                     .child(send_btn),
             );
         }
-        let add_row = div()
-            .id("quick-add-row")
-            .h(px(TITLE_CONTROL_SIZE))
-            .rounded(px(8.))
+        let add_row = bottom_action_button("quick-add-row", "添加一行")
             .bg(rgb(theme.bg3))
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .child("添加一行")
             .on_click(cx.listener(|studio, _, _, cx| {
                 studio.add_quick_row(cx);
                 cx.notify();
             }));
-        let quick_add_center = self.quick_add_center.clone();
-        let content = gpui::container_query(move |_, window, _| {
-            // 主区域先布局，侧栏用发送栏或日志工具栏的实际位置对齐按钮。
-            let panel_bottom = window.viewport_size().height
-                - window.pixel_snap(px(FRAME_PAD_BOTTOM))
-                - window.pixel_snap(px(1.));
-            let button_half_height = window.pixel_snap(px(TITLE_CONTROL_SIZE)) / 2.;
-            let bottom_padding = quick_add_center.get().map_or(
-                px(LOG_TOOLBAR_BOTTOM_PADDING),
-                |center| (panel_bottom - center - button_half_height).max(px(0.)),
+        let quick_add_anchor = self.quick_add_anchor.clone();
+        let content_bottom = Rc::new(Cell::new(px(0.)));
+        let panel_content_bottom = content_bottom.clone();
+        let content = gpui::container_query(move |_, _, _| {
+            // 复制基准按钮的高度，用侧栏内容区实测的底边计算间距。
+            let (button_height, bottom_padding) = quick_add_anchor.get().map_or(
+                (px(TITLE_CONTROL_SIZE), px(LOG_TOOLBAR_BOTTOM_PADDING)),
+                |anchor| (anchor.size.height, (content_bottom.get() - anchor.bottom()).max(px(0.))),
             );
             div().size_full().flex().flex_col()
                 .child(list)
-                .child(div().flex_none().px(px(12.)).pt(px(12.)).pb(bottom_padding).child(add_row))
+                .child(div().flex_none().px(px(12.)).mt(px(12.)).mb(bottom_padding)
+                    .child(add_row.h(button_height)))
         }).flex_1().min_h(px(0.));
         side_panel(theme, panel_width)
             .id("quick-panel")
@@ -594,7 +585,13 @@ impl Studio {
                     .text_size(px(13.))
                     .child("快捷指令"),
             )
-            .child(content)
+            .child(
+                div().id("quick-panel-content").flex().flex_col().flex_1().min_h(px(0.))
+                    .on_prepaint(move |layout, _, _| {
+                        panel_content_bottom.set(layout.bounds.bottom());
+                    })
+                    .child(content),
+            )
     }
 
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -648,7 +645,7 @@ impl Studio {
             insp_hidden: settings.insp_hidden,
             send_hidden: settings.send_hidden,
             quick_open: false,
-            quick_add_center: Rc::default(),
+            quick_add_anchor: Rc::default(),
             quick_rows,
             quick_reflowing: false,
             font_open: !settings.font_collapsed,
@@ -1801,7 +1798,7 @@ impl FiltersCopy for Option<&PaneUi> {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.quick_add_center.set(None);
+        self.quick_add_anchor.set(None);
         if self.quick_open {
             self.reflow_quick_rows(window, cx);
         }
@@ -1928,6 +1925,8 @@ impl Studio {
             .items_center()
             .gap(px(8.))
             .h_full()
+            // 筛选/显示按钮在前，会话标签在其后显示。
+            .when(!self.draft, |drag| drag.child(self.filter_tags(theme, cx)))
             .when(!self.order.is_empty(), |drag| drag.child(self.session_tabs(theme, cx)))
             .child(
                 div()
@@ -1949,7 +1948,6 @@ impl Studio {
                         cx.notify();
                     })),
             )
-            .when(!self.draft, |drag| drag.child(self.filter_tags(theme, cx)))
             // 只有标签右侧的空白区域注册为窗口拖动区。若把 Drag 挂到包住标签的容器上，
             // 命中路径里会带上 Drag hitbox，Windows 会把标签点击当成标题栏拖动直接吞掉。
             .child(
@@ -3520,7 +3518,7 @@ impl Studio {
 
     /// 打印框右下角的操作按钮行：标签已移到标题栏，卡片内只保留操作图标。
     fn card_actions(&self, pane: u64, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
-        let quick_add_center = self.quick_add_center.clone();
+        let quick_add_anchor = self.quick_add_anchor.clone();
         div()
             .flex()
             .flex_none()
@@ -3534,8 +3532,7 @@ impl Studio {
             .child(self.action_buttons(pane, theme, cx))
             .when(self.quick_open && self.send_hidden, |toolbar| {
                 toolbar.on_children_prepainted(move |children, _, _| {
-                    let center = children[0].center().y;
-                    quick_add_center.set(Some(quick_add_center.get().map_or(center, |y| y.max(center))));
+                    set_quick_add_anchor(&quick_add_anchor, children[0]);
                 })
             })
     }
@@ -3849,16 +3846,9 @@ impl Studio {
         view
     }
 
-    fn sendbar(&self, theme: &Palette, pane: u64, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn sendbar(&self, theme: &Palette, pane: u64, cx: &mut Context<Self>) -> gpui::Div {
         let send = self.sends.get(&pane).map(|send| send.input.clone());
-        let quick_add_center = self.quick_add_center.clone();
-        let mut bar = div().id(("sendbar", pane as usize))
-            .bg(rgb(theme.bg2)).border_1().border_color(rgba(theme.line)).rounded(px(10.)).px(px(8.)).pt(px(6.)).pb(px(8.)).flex().flex_col().gap(px(6.))
-            .when(self.quick_open, |bar| bar.on_prepaint(move |layout, _, _| {
-                // 分栏时与最靠下的发送栏对齐。
-                let center = layout.bounds.center().y;
-                quick_add_center.set(Some(quick_add_center.get().map_or(center, |y| y.max(center))));
-            }));
+        let mut bar = div().bg(rgb(theme.bg2)).border_1().border_color(rgba(theme.line)).rounded(px(10.)).px(px(8.)).pt(px(6.)).pb(px(8.)).flex().flex_col().gap(px(6.));
         if let Some(send) = send {
             // 输入框默认 56px（2 行）；内容超过 2 行时按行数自动增高，最多 160px（7 行），再多则在框内滚动。
             let line_count = send.read(cx).as_str().split('\n').count().max(1);
@@ -3900,6 +3890,7 @@ impl Studio {
             );
         }
         let opts = self.settings.send_opts.clone();
+        let quick_add_anchor = self.quick_add_anchor.clone();
         bar = bar.child(
             div()
                 .flex()
@@ -3915,17 +3906,14 @@ impl Studio {
                 })))
                 .child(div().flex_1())
                 .child(
-                    div()
-                        .id(("send-btn", pane as usize))
+                    bottom_action_button(("send-btn", pane as usize), "发送")
                         .px(px(14.))
-                        .h(px(28.))
-                        .rounded(px(6.))
+                        .h(px(30.))
                         .bg(rgb(theme.acc))
                         .text_color(rgb(accent_text(theme)))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .child("发送")
+                        .when(self.quick_open, |button| button.on_prepaint(move |layout, _, _| {
+                            set_quick_add_anchor(&quick_add_anchor, layout.bounds);
+                        }))
                         .on_click(cx.listener(move |studio, _, _, cx| {
                             studio.focused = pane;
                             studio.send_focused(cx);
@@ -4636,6 +4624,31 @@ fn system_icon(glyph: &'static str, size: f32) -> gpui::Div {
         .text_size(px(size))
         .line_height(px(size))
         .child(glyph)
+}
+
+fn bottom_action_button(id: impl Into<gpui::ElementId>, label: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .font_family("Microsoft YaHei")
+        .text_size(px(12.))
+        .line_height(px(20.))
+        .whitespace(gpui::WhiteSpace::Nowrap)
+        .child(label)
+}
+
+fn set_quick_add_anchor(anchor: &Cell<Option<gpui::Bounds<gpui::Pixels>>>, bounds: gpui::Bounds<gpui::Pixels>) {
+    // 分栏时优先选择最靠下的按钮，同高时选择最靠右的按钮。
+    if anchor.get().is_none_or(|current| {
+        (bounds.bottom(), bounds.right()) > (current.bottom(), current.right())
+    }) {
+        anchor.set(Some(bounds));
+    }
 }
 
 fn side_panel(theme: &Palette, width: f32) -> gpui::Div {
