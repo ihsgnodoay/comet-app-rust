@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -21,6 +21,7 @@ use crate::theme::{self, Palette};
 
 const BAUDS: &[u32] = &[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 const TITLE_CONTROL_SIZE: f32 = 32.;
+const LOG_TOOLBAR_BOTTOM_PADDING: f32 = 8.;
 const PANEL_GAP: f32 = 6.;
 // 左右卡片栏与主日志框、主日志框与发送栏之间的距离。
 const SIDE_GAP: f32 = 3.;
@@ -232,6 +233,7 @@ pub struct Studio {
     insp_hidden: bool,
     send_hidden: bool,
     quick_open: bool,
+    quick_add_center: Rc<Cell<Option<gpui::Pixels>>>,
     quick_rows: Vec<QuickRow>,
     quick_reflowing: bool,
     themes_open: bool,
@@ -509,60 +511,90 @@ impl Studio {
                     .items_center()
                     .gap(px(QUICK_ROW_GAP))
                     .child(
-                        text_area(("quick-cmd", index))
-                            .state(row.input.downgrade())
-                            .placeholder("输入指令")
-                            .placeholder_color(rgb(theme.t3))
-                            .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
-                            // 固定宽度，避免滚动列表按最小内容宽度测量时把中文收成竖排。
+                        // 外层卡片固定尺寸与视觉样式；占位符画在输入区下层且不换行，
+                        // 避免空输入框的内建占位符参与最小内容测量时被压成竖排。
+                        div()
+                            .relative()
                             .w(px(field_width))
-                            .flex_none()
                             .h(px(height))
-                            .px(px(10.))
+                            .flex_none()
                             .rounded(px(8.))
                             .bg(rgb(theme.bg0))
                             .border_1()
                             .border_color(rgba(theme.line))
-                            .font_family(font)
-                            .text_size(px(font_size))
-                            .line_height(px(line_height))
-                            .py(px(8.))
-                            .whitespace(gpui::WhiteSpace::Normal),
+                            .when(!has_cmd, |field| {
+                                field.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(11.))
+                                        .top(px(8.))
+                                        .whitespace(gpui::WhiteSpace::Nowrap)
+                                        .text_size(px(font_size))
+                                        .line_height(px(line_height))
+                                        .text_color(rgb(theme.t3))
+                                        .child("输入指令"),
+                                )
+                            })
+                            .child(
+                                text_area(("quick-cmd", index))
+                                    .state(row.input.downgrade())
+                                    .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                                    .w(px(field_width))
+                                    .h(px(height))
+                                    .px(px(10.))
+                                    .font_family(font)
+                                    .text_size(px(font_size))
+                                    .line_height(px(line_height))
+                                    .py(px(8.))
+                                    .whitespace(gpui::WhiteSpace::Normal),
+                            ),
                     )
                     .child(send_btn),
             );
         }
+        let add_row = div()
+            .id("quick-add-row")
+            .h(px(TITLE_CONTROL_SIZE))
+            .rounded(px(8.))
+            .bg(rgb(theme.bg3))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .child("添加一行")
+            .on_click(cx.listener(|studio, _, _, cx| {
+                studio.add_quick_row(cx);
+                cx.notify();
+            }));
+        let quick_add_center = self.quick_add_center.clone();
+        let content = gpui::container_query(move |_, window, _| {
+            // 主区域先布局，侧栏用发送栏或日志工具栏的实际位置对齐按钮。
+            let panel_bottom = window.viewport_size().height
+                - window.pixel_snap(px(FRAME_PAD_BOTTOM))
+                - window.pixel_snap(px(1.));
+            let button_half_height = window.pixel_snap(px(TITLE_CONTROL_SIZE)) / 2.;
+            let bottom_padding = quick_add_center.get().map_or(
+                px(LOG_TOOLBAR_BOTTOM_PADDING),
+                |center| (panel_bottom - center - button_half_height).max(px(0.)),
+            );
+            div().size_full().flex().flex_col()
+                .child(list)
+                .child(div().flex_none().px(px(12.)).pt(px(12.)).pb(bottom_padding).child(add_row))
+        }).flex_1().min_h(px(0.));
         side_panel(theme, panel_width)
             .id("quick-panel")
             .flex_col()
             .child(
                 div()
                     .h(px(36.))
+                    .flex_none()
                     .px(px(12.))
                     .flex()
                     .items_center()
                     .text_size(px(13.))
                     .child("快捷指令"),
             )
-            .child(list)
-            .child(
-                div().px(px(12.)).py(px(12.)).child(
-                    div()
-                        .id("quick-add-row")
-                        .h(px(32.))
-                        .rounded(px(8.))
-                        .bg(rgb(theme.bg3))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .child("添加一行")
-                        .on_click(cx.listener(|studio, _, _, cx| {
-                            studio.add_quick_row(cx);
-                            cx.notify();
-                        })),
-                ),
-            )
+            .child(content)
     }
 
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -616,6 +648,7 @@ impl Studio {
             insp_hidden: settings.insp_hidden,
             send_hidden: settings.send_hidden,
             quick_open: false,
+            quick_add_center: Rc::default(),
             quick_rows,
             quick_reflowing: false,
             font_open: !settings.font_collapsed,
@@ -1768,6 +1801,7 @@ impl FiltersCopy for Option<&PaneUi> {
 
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.quick_add_center.set(None);
         if self.quick_open {
             self.reflow_quick_rows(window, cx);
         }
@@ -3446,6 +3480,10 @@ impl Studio {
     fn action_buttons(&self, pane: u64, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
         // 与标题栏右侧按钮组一致：按钮 32px、间距 4px。
         let mut actions = div().flex().flex_none().items_center().gap(px(4.));
+        actions = actions.child(self.action_button(("log-quick-toggle", pane as usize), theme, ActionIcon::Quick, "快捷指令", cx.listener(move |studio, _, _, cx| {
+            studio.focused = pane;
+            studio.toggle_quick_panel(cx);
+        })).when(self.quick_open, |button| button.bg(rgb(theme.bg3)).border_color(rgba(theme.line2))));
         actions = actions.child(self.action_button(SharedString::from(format!("copy-{pane}")), theme, ActionIcon::Copy, "复制日志", cx.listener(move |studio, _, _, cx| {
             studio.focused = pane;
             studio.copy_log(cx);
@@ -3482,6 +3520,7 @@ impl Studio {
 
     /// 打印框右下角的操作按钮行：标签已移到标题栏，卡片内只保留操作图标。
     fn card_actions(&self, pane: u64, theme: &Palette, cx: &mut Context<Self>) -> gpui::Div {
+        let quick_add_center = self.quick_add_center.clone();
         div()
             .flex()
             .flex_none()
@@ -3490,10 +3529,15 @@ impl Studio {
             // 与标题栏右侧按钮右对齐：卡片右边只保留 1px 描边，不再额外留白。
             .pl(px(8.))
             .pr(px(0.))
-            // 放在卡片底部：按钮 32px + 上 4px / 下 8px 边距。
             .pt(px(4.))
-            .pb(px(8.))
+            .pb(px(LOG_TOOLBAR_BOTTOM_PADDING))
             .child(self.action_buttons(pane, theme, cx))
+            .when(self.quick_open && self.send_hidden, |toolbar| {
+                toolbar.on_children_prepainted(move |children, _, _| {
+                    let center = children[0].center().y;
+                    quick_add_center.set(Some(quick_add_center.get().map_or(center, |y| y.max(center))));
+                })
+            })
     }
 
     fn seg(&self, id: impl Into<gpui::ElementId>, theme: &Palette, label: &'static str, on: bool, handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static) -> gpui::Stateful<gpui::Div> {
@@ -3539,7 +3583,7 @@ impl Studio {
             .text_color(rgb(theme.t2))
             .hover(|style| style.bg(rgb(theme.bg3)).border_color(rgba(theme.line2)).text_color(rgb(theme.t1)))
             .tooltip(move |_, cx| cx.new(|_| TabTooltip { name: tip_name.clone(), theme: tooltip_theme }).into())
-            .child(system_icon(action_glyph(icon), 14.))
+            .child(action_icon(icon, theme, self.quick_open))
             .on_click(handler)
     }
 
@@ -3805,9 +3849,16 @@ impl Studio {
         view
     }
 
-    fn sendbar(&self, theme: &Palette, pane: u64, cx: &mut Context<Self>) -> gpui::Div {
+    fn sendbar(&self, theme: &Palette, pane: u64, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let send = self.sends.get(&pane).map(|send| send.input.clone());
-        let mut bar = div().bg(rgb(theme.bg2)).border_1().border_color(rgba(theme.line)).rounded(px(10.)).px(px(8.)).pt(px(6.)).pb(px(8.)).flex().flex_col().gap(px(6.));
+        let quick_add_center = self.quick_add_center.clone();
+        let mut bar = div().id(("sendbar", pane as usize))
+            .bg(rgb(theme.bg2)).border_1().border_color(rgba(theme.line)).rounded(px(10.)).px(px(8.)).pt(px(6.)).pb(px(8.)).flex().flex_col().gap(px(6.))
+            .when(self.quick_open, |bar| bar.on_prepaint(move |layout, _, _| {
+                // 分栏时与最靠下的发送栏对齐。
+                let center = layout.bounds.center().y;
+                quick_add_center.set(Some(quick_add_center.get().map_or(center, |y| y.max(center))));
+            }));
         if let Some(send) = send {
             // 输入框默认 56px（2 行）；内容超过 2 行时按行数自动增高，最多 160px（7 行），再多则在框内滚动。
             let line_count = send.read(cx).as_str().split('\n').count().max(1);
@@ -3860,8 +3911,7 @@ impl Studio {
                 .child(self.seg(SharedString::from(format!("opt-timer-{pane}")), theme, "定时", opts.timer, cx.listener(|studio, _, _, cx| { studio.settings.send_opts.timer = !studio.settings.send_opts.timer; studio.save(); cx.notify(); })))
                 .child(self.seg(SharedString::from(format!("opt-echo-{pane}")), theme, "回显", opts.echo, cx.listener(|studio, _, _, cx| { studio.settings.send_opts.echo = !studio.settings.send_opts.echo; studio.save(); cx.notify(); })))
                 .child(self.seg(SharedString::from(format!("opt-quick-{pane}")), theme, "快捷", self.quick_open, cx.listener(|studio, _, _, cx| {
-                    studio.quick_open = !studio.quick_open;
-                    cx.notify();
+                    studio.toggle_quick_panel(cx);
                 })))
                 .child(div().flex_1())
                 .child(
@@ -3884,6 +3934,11 @@ impl Studio {
                 ),
         );
         bar
+    }
+
+    fn toggle_quick_panel(&mut self, cx: &mut Context<Self>) {
+        self.quick_open = !self.quick_open;
+        cx.notify();
     }
 
     fn render_node(&mut self, node: &Layout, theme: &Palette, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -4541,9 +4596,10 @@ enum WindowGlyph {
     Close,
 }
 
-/// 工具栏操作图标：复制 / 导出 / 清空 / 连接设置 / 断开连接。
+/// 工具栏操作图标。
 #[derive(Clone, Copy)]
 enum ActionIcon {
+    Quick,
     Copy,
     Export,
     Clear,
@@ -4551,14 +4607,19 @@ enum ActionIcon {
     Power,
 }
 
-fn action_glyph(icon: ActionIcon) -> &'static str {
-    match icon {
+fn action_icon(icon: ActionIcon, theme: &Palette, quick_open: bool) -> gpui::AnyElement {
+    let glyph = match icon {
+        ActionIcon::Quick => {
+            let color = if quick_open { theme.acc } else { theme.t2 };
+            return bolt_icon(rgb(color), rgb(theme.t1)).into_any_element();
+        }
         ActionIcon::Copy => "\u{E8C8}",
         ActionIcon::Export => "\u{E896}",
         ActionIcon::Clear => "\u{E74D}",
         ActionIcon::Sliders => "\u{E713}",
         ActionIcon::Power => "\u{E7E8}",
-    }
+    };
+    system_icon(glyph, 14.).into_any_element()
 }
 
 fn accent_text(theme: &Palette) -> u32 {
