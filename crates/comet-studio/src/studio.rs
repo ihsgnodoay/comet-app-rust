@@ -488,7 +488,10 @@ impl Studio {
                 .border_color(rgba(theme.line))
                 .text_color(rgb(if has_cmd { theme.acc } else { theme.t3 }))
                 .hover(|style| style.bg(rgb(theme.bg3)).border_color(rgba(theme.line2)).text_color(rgb(theme.t1)))
-                .child(system_icon("\u{E724}", 14.))
+                .child(bolt_icon(
+                    rgb(if has_cmd { theme.acc } else { theme.t3 }),
+                    rgb(theme.t1),
+                ))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(move |studio, _, _, cx| {
                     let cmd = quick_logical(input.read(cx).as_str());
@@ -4752,6 +4755,17 @@ const PLUG_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width=
 
 fn plug_icon(mark: gpui::Rgba) -> gpui::Svg {
     svg().data(PLUG_ICON_SVG).size(px(16.)).text_color(mark)
+}
+
+// Solid round vertical lightning bolt used as the quick-command send button icon.
+const BOLT_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" viewBox="0 0 24 24"><path fill="#000" d="M12.12 1.284c.95-1.02 2.685-.263 2.584 1.128l-.016.14L13.67 9h6.302c1.251 0 1.952 1.443 1.178 2.427l-9.177 11.68c-.955 1.216-2.902.367-2.661-1.16L10.33 15.5H4.028c-1.251 0-1.952-1.443-1.178-2.427l9.177-11.68z"/></svg>"##;
+
+fn bolt_icon(mark: gpui::Rgba, hover: gpui::Rgba) -> gpui::Svg {
+    svg()
+        .data(BOLT_ICON_SVG)
+        .size(px(16.))
+        .text_color(mark)
+        .hover(move |style| style.text_color(hover))
 }
 
 fn plus_icon(mark: gpui::Rgba) -> gpui::Div {
