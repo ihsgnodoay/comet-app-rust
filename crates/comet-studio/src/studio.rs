@@ -21,8 +21,10 @@ use crate::theme::{self, Palette};
 
 const BAUDS: &[u32] = &[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 const TITLE_CONTROL_SIZE: f32 = 32.;
+const SEND_BUTTON_HEIGHT: f32 = 30.;
 const LOG_TOOLBAR_BOTTOM_PADDING: f32 = 8.;
-const PANEL_GAP: f32 = 6.;
+const PANEL_GAP: f32 = 4.;
+const SPLIT_MIN_PANE_PX: f32 = 120.;
 // 左右卡片栏与主日志框、主日志框与发送栏之间的距离。
 const SIDE_GAP: f32 = 3.;
 // 左右边卡片栏到窗口左右边框的距离。
@@ -185,6 +187,17 @@ struct PaneSend {
 }
 
 #[derive(Clone)]
+struct SplitDrag {
+    path: Vec<usize>,
+    axis: Axis,
+    left_index: usize,
+    start_pos: f32,
+    available_span: f32,
+    start_left_weight: f32,
+    start_pair_total: f32,
+}
+
+#[derive(Clone)]
 struct QuickDrag {
     row_id: String,
     start_pos: (f32, f32),
@@ -289,6 +302,10 @@ pub struct Studio {
     side_drag: Option<(f32, f32)>,
     /// 右侧卡片栏拖动调宽中：记录按下时的指针 x 与起始宽度。
     right_drag: Option<(f32, f32)>,
+    /// 分栏容器各子窗格的权重（按树路径存储，拖动分隔条时同步增减相邻窗格）。
+    split_ratios: HashMap<Vec<usize>, Vec<f32>>,
+    split_drag: Option<SplitDrag>,
+    split_bounds: Rc<RefCell<HashMap<Vec<usize>, (f32, f32)>>>,
     /// 删除已连接设备时的二次确认（设备 id + 首次点击时间）。
     arm_remove: Option<(String, Instant)>,
     order: Vec<String>,
@@ -737,6 +754,7 @@ impl Studio {
             .flex()
             .items_center()
             .bg(rgb(theme.bg2))
+            .rounded_t(px(9.))
             .border_b_1()
             .border_color(rgba(theme.line))
             .text_size(px(11.5))
@@ -1040,6 +1058,7 @@ impl Studio {
             .max_h_full()
             .flex()
             .flex_col()
+            .rounded_t(px(9.))
             .bg(rgb(theme.bg0))
             .overflow_hidden()
             .child(header)
@@ -1236,10 +1255,12 @@ impl Studio {
         let content_bottom = Rc::new(Cell::new(px(0.)));
         let panel_content_bottom = content_bottom.clone();
         let content = gpui::container_query(move |_, _, _| {
-            // 复制基准按钮的高度，用侧栏内容区实测的底边计算间距。
-            let (button_height, bottom_padding) = quick_add_anchor.get().map_or(
-                (px(TITLE_CONTROL_SIZE), px(LOG_TOOLBAR_BOTTOM_PADDING)),
-                |anchor| (anchor.size.height, (content_bottom.get() - anchor.bottom()).max(px(0.))),
+            // 按钮高度固定保持与快捷栏图标按钮一致（32px），不随底部发送按钮缩小；
+            // 底边距仍对齐基准按钮底边。
+            let button_height = px(TITLE_CONTROL_SIZE);
+            let bottom_padding = quick_add_anchor.get().map_or(
+                px(LOG_TOOLBAR_BOTTOM_PADDING),
+                |anchor| (content_bottom.get() - anchor.bottom()).max(px(0.)),
             );
             let loop_row = div()
                 .w_full()
@@ -1374,6 +1395,9 @@ impl Studio {
             side_tcp: false,
             side_drag: None,
             right_drag: None,
+            split_ratios: HashMap::new(),
+            split_drag: None,
+            split_bounds: Rc::default(),
             arm_remove: None,
             order: Vec::new(),
             tab_scroll: ScrollHandle::new(),
@@ -2424,6 +2448,16 @@ impl Studio {
         Ok(())
     }
 
+    fn prune_split_ratios(&mut self) {
+        let mut live = HashSet::new();
+        let mut path = Vec::new();
+        collect_split_paths(&self.layout, &mut path, &mut live);
+        self.split_ratios.retain(|key, _| live.contains(key));
+        if self.split_drag.as_ref().is_some_and(|drag| !live.contains(&drag.path)) {
+            self.split_drag = None;
+        }
+    }
+
     fn split(&mut self, session: String, direction: SplitDirection, cx: &mut Context<Self>) {
         let new_id = self.next_pane;
         self.next_pane += 1;
@@ -2435,6 +2469,7 @@ impl Studio {
             self.layout.pane_of_session(&session).unwrap_or(self.focused)
         };
         self.layout = self.layout.split(source, direction, new_id, &session);
+        self.prune_split_ratios();
         let base = self.panes.get(&source).cloned_filters();
         self.panes.insert(new_id, base);
         self.sends.insert(new_id, Self::pane_send(cx));
@@ -2449,6 +2484,7 @@ impl Studio {
             return;
         }
         self.layout = self.layout.close_pane(pane).unwrap_or_else(|| Layout::pane(1, None));
+        self.prune_split_ratios();
         self.panes.remove(&pane);
         self.sends.remove(&pane);
         self.logs.remove(&pane);
@@ -2548,6 +2584,7 @@ impl FiltersCopy for Option<&PaneUi> {
 impl Render for Studio {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.quick_add_anchor.set(None);
+        self.split_bounds.borrow_mut().clear();
         if self.quick_open {
             self.reflow_quick_rows(window, cx);
         }
@@ -2597,6 +2634,34 @@ impl Render for Studio {
                         }
                     }
                 }
+                if let Some(drag) = studio.split_drag.clone() {
+                    if !pressed {
+                        studio.split_drag = None;
+                        cx.notify();
+                    } else {
+                        let pos = match drag.axis {
+                            Axis::Horizontal => event.position.x.as_f32(),
+                            Axis::Vertical => event.position.y.as_f32(),
+                        };
+                        let delta_px = pos - drag.start_pos;
+                        let count = drag.left_index + 2;
+                        let entry = studio
+                            .split_ratios
+                            .entry(drag.path.clone())
+                            .or_insert_with(|| normalized_split_weights(None, count));
+                        if apply_split_drag(
+                            entry,
+                            drag.left_index,
+                            drag.start_left_weight,
+                            drag.start_pair_total,
+                            delta_px,
+                            drag.available_span,
+                            SPLIT_MIN_PANE_PX,
+                        ) {
+                            cx.notify();
+                        }
+                    }
+                }
                 if let Some(drag) = studio.quick_drag.clone() {
                     if !pressed {
                         studio.finish_quick_drag(cx);
@@ -2636,6 +2701,9 @@ impl Render for Studio {
                 }
                 if studio.right_drag.is_some() {
                     studio.finish_right_drag();
+                    changed = true;
+                }
+                if studio.split_drag.take().is_some() {
                     changed = true;
                 }
                 if studio.quick_drag.is_some() {
@@ -2782,9 +2850,10 @@ impl Studio {
     }
 
     fn session_tab(&self, id: &str, theme: &'static Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        let name = SharedString::from(self.sessions.name(id).unwrap_or("会话").to_string());
-        let port_name = name.strip_prefix("COM").is_some_and(|n| n.parse::<u32>().is_ok());
-        let tooltip_name = name.clone();
+        let full_name = self.sessions.name(id).unwrap_or("会话").to_string();
+        let display_name = SharedString::from(session_tab_label(&full_name).to_owned());
+        let port_name = display_name.strip_prefix("COM").is_some_and(|n| n.parse::<u32>().is_ok());
+        let tooltip_name = SharedString::from(full_name);
         let session = id.to_owned();
         let session_menu = id.to_owned();
         let session_close = id.to_owned();
@@ -2817,7 +2886,7 @@ impl Studio {
                     .when(port_name, |label| label.text_ellipsis_start())
                     .text_size(px(12.))
                     .line_height(px(12.))
-                    .child(name),
+                    .child(display_name),
             )
             .child(
                 div()
@@ -3645,7 +3714,7 @@ impl Studio {
                 column = column.child(self.empty_state(theme, cx));
             }
         } else if multi {
-            column = column.child(self.render_node(&self.layout.clone(), theme, window, cx).flex_1());
+            column = column.child(self.render_node(&self.layout.clone(), &[], theme, window, cx).flex_1());
         } else {
             // 单窗格：菜单标签已移到标题栏与会话标签并排，打印框只保留日志，操作按钮放在卡片右下角。
             let card = div()
@@ -4634,6 +4703,7 @@ impl Studio {
         let mut bar = div().bg(rgb(theme.bg2)).border_1().border_color(rgba(theme.line)).rounded(px(10.)).px(px(8.)).pt(px(6.)).pb(px(8.)).flex().flex_col().gap(px(6.));
         if let Some(send) = send {
             // 输入框默认 56px（2 行）；内容超过 2 行时按行数自动增高，最多 160px（7 行），再多则在框内滚动。
+            let text_empty = send.read(cx).as_str().is_empty();
             let line_count = send.read(cx).as_str().split('\n').count().max(1);
             let input_height = (56. + (line_count.saturating_sub(2)) as f32 * 20.).min(160.);
             // 多行输入：Enter 换行，Ctrl+Enter 发送。
@@ -4650,26 +4720,50 @@ impl Studio {
                     cx.notify();
                 }
             });
+            // 占位符画在输入区下层且禁止换行，避免拖动分栏时内建占位符被缓存成单字竖排。
             bar = bar.child(
-                div().w_full().on_key_down(send_keys).child(
-                    text_area(("send", pane as usize))
-                        .state(send.downgrade())
-                        .placeholder("输入要发送的内容，支持中文（Enter 换行，Ctrl+Enter 发送）")
-                        .placeholder_color(rgb(theme.t3))
-                        .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
-                        .w_full()
-                        .h(px(input_height))
-                        .px(px(10.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(rgb(theme.bg0))
-                        .border_1()
-                        .border_color(rgba(theme.line2))
-                        .font_family("Microsoft YaHei")
-                        .line_height(px(20.))
-                        .whitespace(gpui::WhiteSpace::Normal)
-                        .overflow_y_scroll(),
-                ),
+                div()
+                    .relative()
+                    .w_full()
+                    .min_w(px(0.))
+                    .h(px(input_height))
+                    .rounded(px(8.))
+                    .bg(rgb(theme.bg0))
+                    .border_1()
+                    .border_color(rgba(theme.line2))
+                    .overflow_hidden()
+                    .on_key_down(send_keys)
+                    .when(text_empty, |field| {
+                        field.child(
+                            div()
+                                .absolute()
+                                .left(px(10.))
+                                .right(px(10.))
+                                .top(px(8.))
+                                .font_family("Microsoft YaHei")
+                                .text_size(px(13.))
+                                .line_height(px(20.))
+                                .whitespace(gpui::WhiteSpace::Nowrap)
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_color(rgb(theme.t3))
+                                .child("输入要发送的内容，支持中文（Enter 换行，Ctrl+Enter 发送）"),
+                        )
+                    })
+                    .child(
+                        text_area(("send", pane as usize))
+                            .state(send.downgrade())
+                            .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                            .w_full()
+                            .h_full()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .font_family("Microsoft YaHei")
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .whitespace(gpui::WhiteSpace::Normal)
+                            .overflow_y_scroll(),
+                    ),
             );
         }
         let opts = self.settings.send_opts.clone();
@@ -4691,7 +4785,7 @@ impl Studio {
                 .child(
                     bottom_action_button(("send-btn", pane as usize), "发送")
                         .px(px(14.))
-                        .h(px(30.))
+                        .h(px(SEND_BUTTON_HEIGHT))
                         .bg(rgb(theme.acc))
                         .text_color(rgb(accent_text(theme)))
                         .when(self.quick_open, |button| button.on_prepaint(move |layout, _, _| {
@@ -4712,19 +4806,113 @@ impl Studio {
         cx.notify();
     }
 
-    fn render_node(&mut self, node: &Layout, theme: &Palette, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_node(&mut self, node: &Layout, path: &[usize], theme: &Palette, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         match node {
             Layout::Pane { id, session_id } => self.pane_card(*id, session_id.clone(), theme, cx),
             Layout::Split { axis, children } => {
-                // 每个分栏容器用其窗格集合生成唯一 id，避免嵌套分栏时状态 id 冲突。
+                let axis = *axis;
+                let children = children.clone();
+                let count = children.len();
+                let path_vec = path.to_vec();
+                let bounds_store = self.split_bounds.clone();
                 let key: Vec<u64> = node.panes().into_iter().map(|(id, _)| id).collect();
-                let mut group = div().id(SharedString::from(format!("split-{key:?}"))).flex().flex_1().min_w(px(0.)).min_h(px(0.)).gap(px(PANEL_GAP));
-                if *axis == Axis::Vertical {
+                let weights = normalized_split_weights(
+                    self.split_ratios.get(&path_vec).map(Vec::as_slice),
+                    count,
+                );
+                let mut group = div()
+                    .id(SharedString::from(format!("split-{key:?}")))
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .on_prepaint(move |layout, _, _| {
+                        bounds_store.borrow_mut().insert(
+                            path_vec.clone(),
+                            (layout.bounds.size.width.as_f32(), layout.bounds.size.height.as_f32()),
+                        );
+                    });
+                if axis == Axis::Vertical {
                     group = group.flex_col();
                 }
-                let children = children.clone();
-                for child in children {
-                    group = group.child(self.render_node(&child, theme, window, cx).flex_1().min_w(px(0.)).min_h(px(0.)));
+                let acc = theme.acc;
+                for (index, child) in children.into_iter().enumerate() {
+                    let mut child_path = path.to_vec();
+                    child_path.push(index);
+                    group = group.child(
+                        self.render_node(&child, &child_path, theme, window, cx)
+                            .flex_grow(weights[index])
+                            .flex_basis(px(0.))
+                            .min_w(px(0.))
+                            .min_h(px(0.)),
+                    );
+                    if index + 1 < count {
+                        let active = self.split_drag.as_ref().is_some_and(|drag| {
+                            drag.path.as_slice() == path && drag.left_index == index
+                        });
+                        let drag_path = path.to_vec();
+                        let resizer_bounds = self.split_bounds.clone();
+                        let bar = div()
+                            .rounded(px(1.))
+                            .bg(if active { rgb(theme.acc) } else { rgba(0x00000000) });
+                        let resizer = div()
+                            .id(SharedString::from(format!("split-resizer-{key:?}-{index}")))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |style| style.bg(rgba((acc << 8) | 0x22)));
+                        let resizer = match axis {
+                            Axis::Horizontal => resizer
+                                .w(px(PANEL_GAP))
+                                .h_full()
+                                .cursor_col_resize()
+                                .child(bar.w(px(2.)).h_full()),
+                            Axis::Vertical => resizer
+                                .h(px(PANEL_GAP))
+                                .w_full()
+                                .cursor_row_resize()
+                                .child(bar.h(px(2.)).w_full()),
+                        };
+                        let resizer = resizer.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |studio, event: &gpui::MouseDownEvent, _, cx| {
+                                let Some(&(w, h)) = resizer_bounds.borrow().get(&drag_path) else {
+                                    return;
+                                };
+                                let total_span = match axis {
+                                    Axis::Horizontal => w,
+                                    Axis::Vertical => h,
+                                };
+                                let available_span = (total_span - PANEL_GAP * (count - 1) as f32).max(1.);
+                                let current = normalized_split_weights(
+                                    studio.split_ratios.get(&drag_path).map(Vec::as_slice),
+                                    count,
+                                );
+                                let start_left_weight = current[index];
+                                let start_pair_total = current[index] + current[index + 1];
+                                studio.split_ratios.insert(drag_path.clone(), current);
+                                let start_pos = match axis {
+                                    Axis::Horizontal => event.position.x.as_f32(),
+                                    Axis::Vertical => event.position.y.as_f32(),
+                                };
+                                studio.split_drag = Some(SplitDrag {
+                                    path: drag_path.clone(),
+                                    axis,
+                                    left_index: index,
+                                    start_pos,
+                                    available_span,
+                                    start_left_weight,
+                                    start_pair_total,
+                                });
+                                studio.picker = None;
+                                studio.menu = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }),
+                        );
+                        group = group.child(resizer);
+                    }
                 }
                 group
             }
@@ -5214,6 +5402,13 @@ fn tcp_label(role: TcpRole, host: &str, port: u16) -> String {
         TcpRole::Client => format!("TCP Client {host}:{port}"),
         TcpRole::Server => format!("TCP Server {host}:{port}"),
     }
+}
+
+fn session_tab_label(full_name: &str) -> &str {
+    full_name
+        .strip_prefix("TCP Client ")
+        .or_else(|| full_name.strip_prefix("TCP Server "))
+        .unwrap_or(full_name)
 }
 
 /// 设备条目副标题里的帧格式，例如 8N1 / 8E1 / 7N2。
@@ -5759,6 +5954,55 @@ fn next_quick_selection_after_delete(ids: &[&str], deleted: &HashSet<String>) ->
     Some(remaining[next_idx].to_owned())
 }
 
+fn normalized_split_weights(existing: Option<&[f32]>, len: usize) -> Vec<f32> {
+    if len == 0 {
+        return Vec::new();
+    }
+    if let Some(weights) = existing {
+        if weights.len() == len {
+            let sum: f32 = weights.iter().copied().filter(|w| w.is_finite() && *w > 0.0).sum();
+            if sum > 0.0 && weights.iter().all(|w| w.is_finite() && *w > 0.0) {
+                return weights.iter().map(|w| *w / sum).collect();
+            }
+        }
+    }
+    vec![1.0 / len as f32; len]
+}
+
+fn apply_split_drag(
+    weights: &mut [f32],
+    left_index: usize,
+    start_left_weight: f32,
+    start_pair_total: f32,
+    delta_px: f32,
+    available_span: f32,
+    min_pane_px: f32,
+) -> bool {
+    if available_span <= 1.0 || left_index + 1 >= weights.len() || start_pair_total <= 0.0 {
+        return false;
+    }
+    let min_w = (min_pane_px / available_span).clamp(0.05, start_pair_total * 0.45);
+    let new_left = (start_left_weight + delta_px / available_span).clamp(min_w, start_pair_total - min_w);
+    let new_right = start_pair_total - new_left;
+    if (weights[left_index] - new_left).abs() <= 0.0005 && (weights[left_index + 1] - new_right).abs() <= 0.0005 {
+        return false;
+    }
+    weights[left_index] = new_left;
+    weights[left_index + 1] = new_right;
+    true
+}
+
+fn collect_split_paths(node: &Layout, path: &mut Vec<usize>, out: &mut HashSet<Vec<usize>>) {
+    if let Layout::Split { children, .. } = node {
+        out.insert(path.clone());
+        for (index, child) in children.iter().enumerate() {
+            path.push(index);
+            collect_split_paths(child, path, out);
+            path.pop();
+        }
+    }
+}
+
 fn wrap_quick_command(window: &Window, text: &str, font: &str, font_size: f32, text_width: f32) -> String {
     let width_limit = (text_width - QUICK_CELL_PAD_X * 2.).max(20.);
     let mut style = window.text_style();
@@ -5801,10 +6045,48 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        move_quick_index, next_quick_selection_after_delete, parse_loop_total, quick_cmd_filled,
-        quick_drop_target, quick_logical, quick_selection_range, Filters, LogDir, LogSelection,
-        LoopStep, LoopTest, SessionStore, TextPoint,
+        apply_split_drag, collect_split_paths, move_quick_index, next_quick_selection_after_delete,
+        normalized_split_weights, parse_loop_total, quick_cmd_filled, quick_drop_target,
+        quick_logical, quick_selection_range, session_tab_label, Filters, Layout, LogDir,
+        LogSelection, LoopStep, LoopTest, SessionStore, SplitDirection, TextPoint,
     };
+
+    #[test]
+    fn session_tab_label_strips_tcp_role_prefix_only_for_display() {
+        assert_eq!(session_tab_label("TCP Client 192.168.1.120:8000"), "192.168.1.120:8000");
+        assert_eq!(session_tab_label("TCP Server 0.0.0.0:9000"), "0.0.0.0:9000");
+        assert_eq!(session_tab_label("COM4"), "COM4");
+        assert_eq!(session_tab_label("调试设备"), "调试设备");
+    }
+
+    #[test]
+    fn split_drag_resizes_adjacent_panes_symmetrically_and_respects_minimum() {
+        let mut weights = normalized_split_weights(None, 2);
+        assert_eq!(weights, vec![0.5, 0.5]);
+
+        assert!(apply_split_drag(&mut weights, 0, 0.5, 1.0, 100.0, 1000.0, 120.0));
+        assert!((weights[0] - 0.6).abs() < 1e-5);
+        assert!((weights[1] - 0.4).abs() < 1e-5);
+
+        // 拖动超出最小宽度限制时应钳制到 min_pane_px / available_span，而非把窗格压成 0。
+        assert!(apply_split_drag(&mut weights, 0, 0.5, 1.0, -900.0, 1000.0, 120.0));
+        assert!((weights[0] - 0.12).abs() < 1e-5);
+        assert!((weights[1] - 0.88).abs() < 1e-5);
+
+        // 树路径收集与裁剪：子分栏被关闭后，其路径应不再存在，而父分栏路径保留。
+        let tree = Layout::pane(1, None)
+            .split(1, SplitDirection::Right, 2, "s2")
+            .split(2, SplitDirection::Down, 3, "s3");
+        let mut paths = HashSet::new();
+        collect_split_paths(&tree, &mut Vec::new(), &mut paths);
+        assert!(paths.contains(&vec![]));
+        assert!(paths.contains(&vec![1]));
+
+        let collapsed = tree.close_pane(3).unwrap();
+        paths.clear();
+        collect_split_paths(&collapsed, &mut Vec::new(), &mut paths);
+        assert_eq!(paths, HashSet::from([vec![]]));
+    }
 
     #[test]
     fn quick_drag_helpers_resolve_target_and_move_indices() {
