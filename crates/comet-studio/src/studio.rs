@@ -1,5 +1,5 @@
 use std::cell::{Cell, OnceCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -31,15 +31,17 @@ const FRAME_PAD_X: f32 = 1.;
 const FRAME_PAD_TOP: f32 = 4.;
 // 卡片栏到窗口底边框的距离。
 const FRAME_PAD_BOTTOM: f32 = 1.;
-// 快捷指令行右侧的发送图标按钮尺寸与行内间距。
-const QUICK_SEND_BUTTON: f32 = 32.;
-const QUICK_ROW_GAP: f32 = 6.;
+// 快捷指令表格列宽、表头高度与单元格内边距。
+const QUICK_NAME_COL: f32 = 76.;
+const QUICK_SEND_COL: f32 = 42.;
+const QUICK_CELL_PAD_X: f32 = 8.;
+const QUICK_TABLE_HEADER_H: f32 = 28.;
 // 左侧卡片栏拖动调宽的上下限：最窄 268px（与默认宽度一致），最宽 420px。
 const SIDE_MIN_WIDTH: f32 = 268.;
 const SIDE_MAX_WIDTH: f32 = 420.;
-// 右侧卡片栏（快捷指令 / 检查器）拖动调宽上下限，与左侧一致。
+// 右侧卡片栏（快捷指令 / 检查器）拖动调宽上下限，放宽上限便于展示长表格指令。
 const RIGHT_MIN_WIDTH: f32 = 268.;
-const RIGHT_MAX_WIDTH: f32 = 420.;
+const RIGHT_MAX_WIDTH: f32 = 560.;
 // 优先压缩状态点和关闭按钮两侧的留白，再截断会话名。
 const TAB_ICON_SHRINK: f32 = 100.;
 const TAB_COLORS: &[u32] = &[
@@ -176,8 +178,10 @@ struct PaneSend {
 
 struct QuickRow {
     id: String,
+    label: Entity<EditableTextState>,
     input: Entity<EditableTextState>,
-    _subscription: gpui::Subscription,
+    _label_sub: gpui::Subscription,
+    _input_sub: gpui::Subscription,
 }
 
 struct TabTooltip {
@@ -235,6 +239,8 @@ pub struct Studio {
     quick_open: bool,
     quick_add_anchor: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     quick_rows: Vec<QuickRow>,
+    quick_selected: HashSet<String>,
+    quick_anchor: Option<String>,
     quick_reflowing: bool,
     themes_open: bool,
     font_open: bool,
@@ -371,32 +377,48 @@ impl Studio {
         PaneSend { input, _subscription: subscription }
     }
 
-    fn quick_row(cx: &mut Context<Self>, id: String, cmd: &str, font_size: f32) -> QuickRow {
+    fn quick_row(cx: &mut Context<Self>, id: String, label_text: &str, cmd: &str, font_size: f32) -> QuickRow {
+        let label = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
+        let clean_label = quick_logical(label_text);
+        if !clean_label.is_empty() {
+            label.update(cx, |state, cx| state.emplace(&clean_label, cx));
+        }
         let input = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let logical = quick_logical(cmd);
         if !logical.is_empty() {
             input.update(cx, |state, cx| state.emplace(&logical, cx));
         }
         let _ = font_size;
-        let subscription = cx.subscribe(&input, |studio, _, _: &TextChanged, cx| {
+        let label_sel_id = id.clone();
+        let label_sub = cx.subscribe(&label, move |studio, _, _: &TextChanged, cx| {
             if studio.quick_reflowing {
                 return;
             }
+            studio.select_quick_row(&label_sel_id, false);
             studio.sync_quick_commands(cx);
             cx.notify();
         });
-        QuickRow { id, input, _subscription: subscription }
+        let input_sel_id = id.clone();
+        let input_sub = cx.subscribe(&input, move |studio, _, _: &TextChanged, cx| {
+            if studio.quick_reflowing {
+                return;
+            }
+            studio.select_quick_row(&input_sel_id, false);
+            studio.sync_quick_commands(cx);
+            cx.notify();
+        });
+        QuickRow { id, label, input, _label_sub: label_sub, _input_sub: input_sub }
     }
 
     fn quick_rows_from(cx: &mut Context<Self>, commands: &[comet_core::QuickCommand], font_size: f32) -> Vec<QuickRow> {
-        // 只还原填过指令的行；未填写的空输入框不保留，需要新增时点「添加一行」。
+        // 只还原填过名称或指令的行；完全空的行不保留，需要新增时点「添加一行」。
         let rows: Vec<_> = commands
             .iter()
-            .filter(|command| quick_cmd_filled(&command.cmd))
-            .map(|command| Self::quick_row(cx, command.id.clone(), &command.cmd, font_size))
+            .filter(|command| quick_cmd_filled(&command.cmd) || quick_cmd_filled(&command.label))
+            .map(|command| Self::quick_row(cx, command.id.clone(), &command.label, &command.cmd, font_size))
             .collect();
         if rows.is_empty() {
-            return vec![Self::quick_row(cx, "q1".into(), "", font_size)];
+            return vec![Self::quick_row(cx, "q1".into(), "", "", font_size)];
         }
         rows
     }
@@ -413,35 +435,76 @@ impl Studio {
     }
 
     fn sync_quick_commands(&mut self, cx: &gpui::App) {
-        // 只保存已填写指令的行：空输入框不写入配置，下次打开应用时不会再出现。
+        // 只保存填写了名称或指令的行：完全空的行不写入配置，下次打开应用时不会再出现。
         self.settings.quick_commands = self.quick_rows.iter().filter_map(|row| {
+            let label = quick_logical(row.label.read(cx).as_str());
             let cmd = quick_logical(row.input.read(cx).as_str());
-            if !quick_cmd_filled(&cmd) {
+            if !quick_cmd_filled(&cmd) && !quick_cmd_filled(&label) {
                 return None;
             }
-            let label = self.settings.quick_commands.iter()
-                .find(|command| command.id == row.id)
-                .map(|command| command.label.clone())
-                .filter(|label| !label.is_empty())
-                .unwrap_or_else(|| cmd.clone());
             Some(comet_core::QuickCommand { id: row.id.clone(), label, cmd })
         }).collect();
         self.save();
     }
 
+    fn select_quick_row(&mut self, id: &str, shift: bool) -> bool {
+        let ids: Vec<&str> = self.quick_rows.iter().map(|row| row.id.as_str()).collect();
+        let next = if shift {
+            quick_selection_range(&ids, self.quick_anchor.as_deref(), id)
+        } else {
+            let mut single = HashSet::new();
+            single.insert(id.to_owned());
+            single
+        };
+        let next_anchor = if shift && self.quick_anchor.as_deref().is_some_and(|anchor| ids.contains(&anchor)) {
+            self.quick_anchor.clone()
+        } else {
+            Some(id.to_owned())
+        };
+        let changed = self.quick_selected != next || self.quick_anchor != next_anchor;
+        self.quick_selected = next;
+        self.quick_anchor = next_anchor;
+        changed
+    }
+
     fn add_quick_row(&mut self, cx: &mut Context<Self>) {
         let id = self.next_quick_id();
-        self.quick_rows.push(Self::quick_row(cx, id, "", self.settings.font_size as f32));
+        self.quick_rows.push(Self::quick_row(cx, id.clone(), "", "", self.settings.font_size as f32));
+        self.select_quick_row(&id, false);
         self.sync_quick_commands(cx);
+    }
+
+    fn remove_selected_quick_rows(&mut self, cx: &mut Context<Self>) -> bool {
+        let active: HashSet<String> = self
+            .quick_rows
+            .iter()
+            .filter(|row| self.quick_selected.contains(&row.id))
+            .map(|row| row.id.clone())
+            .collect();
+        if active.is_empty() {
+            return false;
+        }
+        let ids: Vec<&str> = self.quick_rows.iter().map(|row| row.id.as_str()).collect();
+        let next_id = next_quick_selection_after_delete(&ids, &active);
+        self.quick_rows.retain(|row| !active.contains(&row.id));
+        self.quick_selected.clear();
+        if let Some(id) = next_id {
+            self.quick_selected.insert(id.clone());
+            self.quick_anchor = Some(id);
+        } else {
+            self.quick_anchor = None;
+        }
+        self.sync_quick_commands(cx);
+        true
     }
 
     fn reflow_quick_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let font = theme::font_family(&self.settings.font);
         let font_size = self.settings.font_size as f32;
-        let width = self.quick_field_width();
+        let text_width = self.quick_data_text_width();
         let inputs: Vec<_> = self.quick_rows.iter().map(|row| row.input.clone()).collect();
         for input in inputs {
-            let wrapped = wrap_quick_command(window, &quick_logical(input.read(cx).as_str()), font, font_size, width);
+            let wrapped = wrap_quick_command(window, &quick_logical(input.read(cx).as_str()), font, font_size, text_width);
             if input.read(cx).as_str() == wrapped {
                 continue;
             }
@@ -456,40 +519,106 @@ impl Studio {
 
     fn quick_panel(&self, theme: &Palette, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let panel_width = self.right_width();
-        let field_width = self.quick_field_width();
-        let mut list = div()
+        let table_width = self.quick_table_width();
+        let data_col_width = self.quick_data_col_width();
+        let data_text_width = self.quick_data_text_width();
+        let header = div()
+            .w_full()
+            .h(px(QUICK_TABLE_HEADER_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(rgb(theme.bg2))
+            .border_b_1()
+            .border_color(rgba(theme.line))
+            .text_size(px(11.5))
+            .text_color(rgb(theme.t2))
+            .font_family("Microsoft YaHei")
+            .rounded_t(px(7.))
+            .child(
+                div()
+                    .w(px(QUICK_NAME_COL))
+                    .h_full()
+                    .flex_none()
+                    .px(px(QUICK_CELL_PAD_X))
+                    .flex()
+                    .items_center()
+                    .border_r_1()
+                    .border_color(rgba(theme.line))
+                    .child("名称"),
+            )
+            .child(
+                div()
+                    .w(px(data_col_width))
+                    .h_full()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .px(px(QUICK_CELL_PAD_X))
+                    .flex()
+                    .items_center()
+                    .border_r_1()
+                    .border_color(rgba(theme.line))
+                    .child("数据"),
+            )
+            .child(
+                div()
+                    .w(px(QUICK_SEND_COL))
+                    .h_full()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child("发送"),
+            );
+
+        let mut rows_body = div()
             .id("quick-command-list")
-            .flex_1()
+            .w_full()
             .min_h(px(0.))
             .overflow_y_scroll()
             .flex()
-            .flex_col()
-            .gap(px(8.))
-            .px(px(12.))
-            .pt(px(12.));
+            .flex_col();
+
         let font = theme::font_family(&self.settings.font);
         let font_size = self.settings.font_size as f32;
         let line_height = (font_size * 1.5).max(20.);
+        let row_count = self.quick_rows.len();
+        if row_count == 0 {
+            rows_body = rows_body.child(
+                div()
+                    .w_full()
+                    .h(px(48.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme.t3))
+                    .font_family("Microsoft YaHei")
+                    .child("暂无指令，点击「添加一行」新增"),
+            );
+        }
         for (index, row) in self.quick_rows.iter().enumerate() {
-            let wrapped = wrap_quick_command(window, &quick_logical(row.input.read(cx).as_str()), font, font_size, field_width);
+            let is_last = index + 1 == row_count;
+            let selected = self.quick_selected.contains(&row.id);
+            let wrapped = wrap_quick_command(window, &quick_logical(row.input.read(cx).as_str()), font, font_size, data_text_width);
             let lines = wrapped.split('\n').count().max(1) as f32;
-            let height = (18. + lines * line_height).max(36.);
+            let row_height = (16. + lines * line_height).max(36.);
+            let has_label = quick_cmd_filled(row.label.read(cx).as_str());
             let has_cmd = quick_cmd_filled(row.input.read(cx).as_str());
             let input = row.input.clone();
             let send_btn = div()
                 .id(SharedString::from(format!("quick-send-{}", row.id)))
-                .size(px(QUICK_SEND_BUTTON))
+                .w(px(QUICK_SEND_COL))
+                .h_full()
                 .flex_none()
-                .rounded(px(8.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .bg(rgb(theme.bg2))
-                .border_1()
-                .border_color(rgba(theme.line))
+                .when(is_last, |btn| btn.rounded_br(px(7.)))
                 .text_color(rgb(if has_cmd { theme.acc } else { theme.t3 }))
-                .hover(|style| style.bg(rgb(theme.bg3)).border_color(rgba(theme.line2)).text_color(rgb(theme.t1)))
+                .hover(|style| style.bg(rgb(theme.bg3)).text_color(rgb(theme.t1)))
                 .child(bolt_icon(
                     rgb(if has_cmd { theme.acc } else { theme.t3 }),
                     rgb(theme.t1),
@@ -504,54 +633,221 @@ impl Studio {
                     }
                     cx.notify();
                 }));
-            list = list.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(QUICK_ROW_GAP))
-                    .child(
-                        // 外层卡片固定尺寸与视觉样式；占位符画在输入区下层且不换行，
-                        // 避免空输入框的内建占位符参与最小内容测量时被压成竖排。
-                        div()
-                            .relative()
-                            .w(px(field_width))
-                            .h(px(height))
-                            .flex_none()
-                            .rounded(px(8.))
-                            .bg(rgb(theme.bg0))
-                            .border_1()
-                            .border_color(rgba(theme.line))
-                            .when(!has_cmd, |field| {
-                                field.child(
-                                    div()
-                                        .absolute()
-                                        .left(px(11.))
-                                        .top(px(8.))
-                                        .whitespace(gpui::WhiteSpace::Nowrap)
-                                        .text_size(px(font_size))
-                                        .line_height(px(line_height))
-                                        .text_color(rgb(theme.t3))
-                                        .child("输入指令"),
-                                )
-                            })
-                            .child(
-                                text_area(("quick-cmd", index))
-                                    .state(row.input.downgrade())
-                                    .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
-                                    .w(px(field_width))
-                                    .h(px(height))
-                                    .px(px(10.))
-                                    .font_family(font)
+
+            let row_sel_id = row.id.clone();
+            let name_sel_id = row.id.clone();
+            let data_sel_id = row.id.clone();
+            let mut row_el = div()
+                .id(SharedString::from(format!("quick-row-{}", row.id)))
+                .relative()
+                .w_full()
+                .h(px(row_height))
+                .flex_none()
+                .flex()
+                .items_stretch()
+                .when(!is_last, |r| r.border_b_1().border_color(rgba(theme.line)))
+                .when(is_last, |r| r.rounded_b(px(7.)))
+                .when(selected, |r| {
+                    r.bg(rgba((theme.acc << 8) | 0x1A))
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(2.))
+                                .bg(rgb(theme.acc)),
+                        )
+                })
+                .when(!selected, |r| {
+                    r.bg(rgb(theme.bg0)).hover(|style| style.bg(rgb(theme.bg1)))
+                })
+                .on_mouse_down(MouseButton::Left, cx.listener(move |studio, event: &gpui::MouseDownEvent, _, cx| {
+                    if studio.select_quick_row(&row_sel_id, event.modifiers.shift) {
+                        cx.notify();
+                    }
+                }));
+
+            row_el = row_el
+                .child(
+                    div()
+                        .relative()
+                        .w(px(QUICK_NAME_COL))
+                        .h_full()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .border_r_1()
+                        .border_color(rgba(theme.line))
+                        .capture_any_mouse_down(cx.listener(move |studio, event: &gpui::MouseDownEvent, _, cx| {
+                            if event.button != MouseButton::Left {
+                                return;
+                            }
+                            let range_select = event.modifiers.shift
+                                && studio.quick_anchor.as_deref().is_some_and(|anchor| anchor != name_sel_id.as_str());
+                            if range_select {
+                                // Shift+点击其他行用于范围多选，阻止目标输入框抢占焦点做字词选区。
+                                cx.stop_propagation();
+                            }
+                            if studio.select_quick_row(&name_sel_id, event.modifiers.shift) {
+                                cx.notify();
+                            }
+                        }))
+                        .when(!has_label, |cell| {
+                            cell.child(
+                                div()
+                                    .absolute()
+                                    .left(px(QUICK_CELL_PAD_X + 1.))
+                                    .whitespace(gpui::WhiteSpace::Nowrap)
+                                    .font_family("Microsoft YaHei")
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(rgb(theme.t3))
+                                    .child("名称"),
+                            )
+                        })
+                        .child(
+                            text_input(SharedString::from(format!("quick-label-{}", row.id)))
+                                .state(row.label.downgrade())
+                                .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                                .w_full()
+                                .h(px(32.))
+                                .px(px(QUICK_CELL_PAD_X))
+                                .py(px(7.))
+                                .font_family("Microsoft YaHei")
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .whitespace(gpui::WhiteSpace::Nowrap)
+                                .overflow_hidden(),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h_full()
+                        .border_r_1()
+                        .border_color(rgba(theme.line))
+                        .capture_any_mouse_down(cx.listener(move |studio, event: &gpui::MouseDownEvent, _, cx| {
+                            if event.button != MouseButton::Left {
+                                return;
+                            }
+                            let range_select = event.modifiers.shift
+                                && studio.quick_anchor.as_deref().is_some_and(|anchor| anchor != data_sel_id.as_str());
+                            if range_select {
+                                cx.stop_propagation();
+                            }
+                            if studio.select_quick_row(&data_sel_id, event.modifiers.shift) {
+                                cx.notify();
+                            }
+                        }))
+                        .when(!has_cmd, |cell| {
+                            cell.child(
+                                div()
+                                    .absolute()
+                                    .left(px(QUICK_CELL_PAD_X + 1.))
+                                    .top(px(8.))
+                                    .whitespace(gpui::WhiteSpace::Nowrap)
                                     .text_size(px(font_size))
                                     .line_height(px(line_height))
-                                    .py(px(8.))
-                                    .whitespace(gpui::WhiteSpace::Normal),
-                            ),
-                    )
-                    .child(send_btn),
-            );
+                                    .text_color(rgb(theme.t3))
+                                    .child("输入指令"),
+                            )
+                        })
+                        .child(
+                            text_area(SharedString::from(format!("quick-cmd-{}", row.id)))
+                                .state(row.input.downgrade())
+                                .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                                .w(px(data_text_width))
+                                .h_full()
+                                .px(px(QUICK_CELL_PAD_X))
+                                .font_family(font)
+                                .text_size(px(font_size))
+                                .line_height(px(line_height))
+                                .py(px(8.))
+                                .whitespace(gpui::WhiteSpace::Normal),
+                        ),
+                )
+                .child(send_btn);
+
+            rows_body = rows_body.child(row_el);
         }
+
+        let table = div()
+            .w(px(table_width))
+            .max_h_full()
+            .flex()
+            .flex_col()
+            .rounded(px(8.))
+            .bg(rgb(theme.bg0))
+            .border_1()
+            .border_color(rgba(theme.line))
+            .overflow_hidden()
+            .child(header)
+            .child(rows_body);
+
+        let list = div()
+            .flex_1()
+            .min_h(px(0.))
+            .flex()
+            .flex_col()
+            .px(px(12.))
+            .pt(px(8.))
+            .child(table);
+
+        let selected_count = self
+            .quick_rows
+            .iter()
+            .filter(|row| self.quick_selected.contains(&row.id))
+            .count();
+        let has_selection = selected_count > 0;
+        let delete_label = if selected_count > 1 {
+            format!("删除选中 ({selected_count})")
+        } else {
+            "删除选中".to_owned()
+        };
+        let delete_btn = div()
+            .id("quick-delete-selected")
+            .w_full()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .font_family("Microsoft YaHei")
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .whitespace(gpui::WhiteSpace::Nowrap)
+            .border_1()
+            .when(has_selection, |btn| {
+                btn.cursor_pointer()
+                    .bg(rgba((theme.err << 8) | 0x1A))
+                    .border_color(rgba((theme.err << 8) | 0x66))
+                    .text_color(rgb(theme.err))
+                    .hover(|style| {
+                        style
+                            .bg(rgba((theme.err << 8) | 0x29))
+                            .border_color(rgba((theme.err << 8) | 0x99))
+                    })
+                    .child(bin_icon(rgb(theme.err), rgb(theme.err), 13.))
+            })
+            .when(!has_selection, |btn| {
+                btn.bg(rgb(theme.bg2))
+                    .border_color(rgba(theme.line))
+                    .text_color(rgb(theme.t3))
+                    .child(bin_icon(rgb(theme.t3), rgb(theme.t3), 13.))
+            })
+            .child(delete_label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|studio, _, _, cx| {
+                if !studio.remove_selected_quick_rows(cx) {
+                    studio.toast = "请先选中要删除的指令".into();
+                }
+                cx.notify();
+            }));
+
         let add_row = bottom_action_button("quick-add-row", "添加一行")
             .bg(rgb(theme.bg3))
             .on_click(cx.listener(|studio, _, _, cx| {
@@ -569,8 +865,18 @@ impl Studio {
             );
             div().size_full().flex().flex_col()
                 .child(list)
-                .child(div().flex_none().px(px(12.)).mt(px(12.)).mb(bottom_padding)
-                    .child(add_row.h(button_height)))
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(12.))
+                        .mt(px(12.))
+                        .mb(bottom_padding)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(delete_btn.h(button_height))
+                        .child(add_row.h(button_height)),
+                )
         }).flex_1().min_h(px(0.));
         side_panel(theme, panel_width)
             .id("quick-panel")
@@ -599,7 +905,7 @@ impl Studio {
         let store = SettingsStore::load(&path);
         // 启动时清掉配置里遗留的空快捷指令（旧版本会把空输入框一并保存）。
         let mut settings = store.get();
-        settings.quick_commands.retain(|command| quick_cmd_filled(&command.cmd));
+        settings.quick_commands.retain(|command| quick_cmd_filled(&command.cmd) || quick_cmd_filled(&command.label));
         let load_warning = store.load_warning().unwrap_or_default().to_owned();
         let device_name = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
         let search = cx.new(|cx| EditableTextState::new(StringStorage::default(), cx));
@@ -647,6 +953,8 @@ impl Studio {
             quick_open: false,
             quick_add_anchor: Rc::default(),
             quick_rows,
+            quick_selected: HashSet::new(),
+            quick_anchor: None,
             quick_reflowing: false,
             font_open: !settings.font_collapsed,
             store,
@@ -1501,9 +1809,19 @@ impl Studio {
         self.settings.right_width.clamp(RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH)
     }
 
-    /// 快捷指令输入框宽度：面板宽减去左右边框、列表内边距、发送按钮和行内间距。
-    fn quick_field_width(&self) -> f32 {
-        (self.right_width() - 2. - 24. - QUICK_SEND_BUTTON - QUICK_ROW_GAP).max(80.)
+    /// 快捷指令表格宽度：面板宽减去左右边框和列表内边距。
+    fn quick_table_width(&self) -> f32 {
+        (self.right_width() - 2. - 24.).max(180.)
+    }
+
+    /// 快捷指令表格中「数据」列宽度（含右侧分隔线）。
+    fn quick_data_col_width(&self) -> f32 {
+        (self.quick_table_width() - 2. - QUICK_NAME_COL - QUICK_SEND_COL).max(60.)
+    }
+
+    /// 快捷指令表格中「数据」文本区宽度（扣除分隔线）。
+    fn quick_data_text_width(&self) -> f32 {
+        (self.quick_data_col_width() - 1.).max(40.)
     }
 
     fn finish_side_drag(&mut self) {
@@ -4842,6 +5160,17 @@ fn bolt_icon(mark: gpui::Rgba, hover: gpui::Rgba) -> gpui::Svg {
         .hover(move |style| style.text_color(hover))
 }
 
+// Solid round bin icon (round/solid/bin.svg) used as the quick-command delete button icon.
+const BIN_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" viewBox="0 0 24 24"><path fill="#000" d="M19 9a1 1 0 0 1 1 1v9a4 4 0 0 1-4 4H8a4 4 0 0 1-4-4v-9a1 1 0 0 1 1-1h3v9a1 1 0 1 0 2 0V9h4v9a1 1 0 1 0 2 0V9zm-6-8a3 3 0 0 1 3 3v1h5a1 1 0 1 1 0 2H3a1 1 0 0 1 0-2h5V4a3 3 0 0 1 3-3zm-2 2a1 1 0 0 0-1 1v1h4V4a1 1 0 0 0-1-1z"/></svg>"##;
+
+fn bin_icon(mark: gpui::Rgba, hover: gpui::Rgba, size: f32) -> gpui::Svg {
+    svg()
+        .data(BIN_ICON_SVG)
+        .size(px(size))
+        .text_color(mark)
+        .hover(move |style| style.text_color(hover))
+}
+
 fn plus_icon(mark: gpui::Rgba) -> gpui::Div {
     div()
         .size(px(12.))
@@ -4885,8 +5214,37 @@ fn quick_cmd_filled(cmd: &str) -> bool {
     !quick_logical(cmd).trim().is_empty()
 }
 
-fn wrap_quick_command(window: &Window, text: &str, font: &str, font_size: f32, field_width: f32) -> String {
-    let width_limit = field_width - 20. - 2.;
+fn quick_selection_range(ids: &[&str], anchor: Option<&str>, target: &str) -> HashSet<String> {
+    let mut selected = HashSet::new();
+    let Some(target_idx) = ids.iter().position(|id| *id == target) else {
+        return selected;
+    };
+    let anchor_idx = anchor
+        .and_then(|anchor| ids.iter().position(|id| *id == anchor))
+        .unwrap_or(target_idx);
+    let (lo, hi) = if anchor_idx <= target_idx {
+        (anchor_idx, target_idx)
+    } else {
+        (target_idx, anchor_idx)
+    };
+    for id in &ids[lo..=hi] {
+        selected.insert((*id).to_owned());
+    }
+    selected
+}
+
+fn next_quick_selection_after_delete(ids: &[&str], deleted: &HashSet<String>) -> Option<String> {
+    let first_removed = ids.iter().position(|id| deleted.contains(*id))?;
+    let remaining: Vec<&str> = ids.iter().copied().filter(|id| !deleted.contains(*id)).collect();
+    if remaining.is_empty() {
+        return None;
+    }
+    let next_idx = first_removed.min(remaining.len() - 1);
+    Some(remaining[next_idx].to_owned())
+}
+
+fn wrap_quick_command(window: &Window, text: &str, font: &str, font_size: f32, text_width: f32) -> String {
+    let width_limit = (text_width - QUICK_CELL_PAD_X * 2.).max(20.);
     let mut style = window.text_style();
     style.font_family = font.to_owned().into();
     style.font_size = px(font_size).into();
@@ -4924,7 +5282,52 @@ fn settings_path() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{quick_cmd_filled, quick_logical, Filters, LogDir, LogSelection, SessionStore, TextPoint};
+    use std::collections::HashSet;
+
+    use super::{
+        next_quick_selection_after_delete, quick_cmd_filled, quick_logical,
+        quick_selection_range, Filters, LogDir, LogSelection, SessionStore, TextPoint,
+    };
+
+    #[test]
+    fn quick_selection_range_covers_forward_and_backward_shift_clicks() {
+        let ids = ["q1", "q2", "q3", "q4", "q5"];
+        let forward = quick_selection_range(&ids, Some("q2"), "q4");
+        assert_eq!(forward, HashSet::from(["q2".into(), "q3".into(), "q4".into()]));
+
+        let backward = quick_selection_range(&ids, Some("q4"), "q1");
+        assert_eq!(backward, HashSet::from(["q1".into(), "q2".into(), "q3".into(), "q4".into()]));
+
+        let no_anchor = quick_selection_range(&ids, None, "q3");
+        assert_eq!(no_anchor, HashSet::from(["q3".into()]));
+
+        let missing_anchor = quick_selection_range(&ids, Some("gone"), "q5");
+        assert_eq!(missing_anchor, HashSet::from(["q5".into()]));
+    }
+
+    #[test]
+    fn quick_delete_moves_selection_to_next_row_or_new_last_row() {
+        let ids = ["q1", "q2", "q3", "q4", "q5"];
+
+        assert_eq!(
+            next_quick_selection_after_delete(&ids, &HashSet::from(["q2".into()])),
+            Some("q3".into()),
+        );
+        assert_eq!(
+            next_quick_selection_after_delete(&ids, &HashSet::from(["q5".into()])),
+            Some("q4".into()),
+        );
+        assert_eq!(
+            next_quick_selection_after_delete(&ids, &HashSet::from(["q2".into(), "q3".into(), "q4".into()])),
+            Some("q5".into()),
+        );
+        assert_eq!(
+            next_quick_selection_after_delete(&ids, &HashSet::from(["q3".into(), "q4".into(), "q5".into()])),
+            Some("q2".into()),
+        );
+        let all: HashSet<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+        assert_eq!(next_quick_selection_after_delete(&ids, &all), None);
+    }
 
     #[test]
     fn blank_quick_commands_are_dropped() {
