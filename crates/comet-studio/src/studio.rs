@@ -1,4 +1,4 @@
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -36,6 +36,14 @@ const QUICK_NAME_COL: f32 = 76.;
 const QUICK_SEND_COL: f32 = 42.;
 const QUICK_CELL_PAD_X: f32 = 8.;
 const QUICK_TABLE_HEADER_H: f32 = 28.;
+// 循环测试：默认总次数、最大次数、单条指令等待响应超时与右侧次数/停止控件宽度。
+const LOOP_DEFAULT_TOTAL: u32 = 10;
+const LOOP_MAX_TOTAL: u32 = 9999;
+const LOOP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+const LOOP_COUNT_CONTROL_W: f32 = 52.;
+// 快捷指令左键长按拖动：按住阈值与激活前允许的位移（超过则让位于输入框文字拖选）。
+const QUICK_DRAG_HOLD: Duration = Duration::from_millis(220);
+const QUICK_DRAG_CANCEL_DIST: f32 = 6.;
 // 左侧卡片栏拖动调宽的上下限：最窄 268px（与默认宽度一致），最宽 420px。
 const SIDE_MIN_WIDTH: f32 = 268.;
 const SIDE_MAX_WIDTH: f32 = 420.;
@@ -176,12 +184,72 @@ struct PaneSend {
     _subscription: gpui::Subscription,
 }
 
+#[derive(Clone)]
+struct QuickDrag {
+    row_id: String,
+    start_pos: (f32, f32),
+    pressed_at: Instant,
+    active: bool,
+    target_id: Option<String>,
+}
+
 struct QuickRow {
     id: String,
     label: Entity<EditableTextState>,
     input: Entity<EditableTextState>,
     _label_sub: gpui::Subscription,
     _input_sub: gpui::Subscription,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LoopStep {
+    Send { round: u32, cmd: String },
+    Complete { total: u32 },
+}
+
+struct LoopTest {
+    session: String,
+    commands: Vec<String>,
+    total: u32,
+    round: u32,
+    index: usize,
+    sent_at: Instant,
+    awaiting_rx: bool,
+}
+
+impl LoopTest {
+    fn new(session: String, commands: Vec<String>, total: u32, now: Instant) -> Self {
+        Self {
+            session,
+            commands,
+            total,
+            round: 1,
+            index: 0,
+            sent_at: now,
+            awaiting_rx: true,
+        }
+    }
+
+    fn current_cmd(&self) -> &str {
+        self.commands.get(self.index).map(String::as_str).unwrap_or("")
+    }
+
+    fn advance(&mut self) -> LoopStep {
+        if self.index + 1 < self.commands.len() {
+            self.index += 1;
+            LoopStep::Send { round: self.round, cmd: self.commands[self.index].clone() }
+        } else if self.round < self.total {
+            self.round += 1;
+            self.index = 0;
+            LoopStep::Send { round: self.round, cmd: self.commands[0].clone() }
+        } else {
+            LoopStep::Complete { total: self.total }
+        }
+    }
+
+    fn is_timed_out(&self, now: Instant, timeout: Duration) -> bool {
+        self.awaiting_rx && now.saturating_duration_since(self.sent_at) >= timeout
+    }
 }
 
 struct TabTooltip {
@@ -241,7 +309,12 @@ pub struct Studio {
     quick_rows: Vec<QuickRow>,
     quick_selected: HashSet<String>,
     quick_anchor: Option<String>,
+    quick_drag: Option<QuickDrag>,
+    quick_row_bounds: Rc<RefCell<Vec<(String, f32, f32)>>>,
     quick_reflowing: bool,
+    loop_total_input: Entity<EditableTextState>,
+    loop_test: Option<LoopTest>,
+    loop_done: u32,
     themes_open: bool,
     font_open: bool,
     menu: Option<(gpui::Pixels, gpui::Pixels, String)>,
@@ -517,11 +590,146 @@ impl Studio {
         }
     }
 
+    fn start_loop_test(&mut self, cx: &mut Context<Self>) {
+        if self.loop_test.is_some() {
+            return;
+        }
+        let Some(session) = self.focused_session() else {
+            self.toast = "请先连接设备后再开始循环测试".into();
+            return;
+        };
+        if !self.links.contains_key(&session) {
+            self.toast = "当前会话未连接，无法开始循环测试".into();
+            return;
+        }
+        let commands: Vec<String> = self
+            .quick_rows
+            .iter()
+            .map(|row| quick_logical(row.input.read(cx).as_str()))
+            .filter(|cmd| quick_cmd_filled(cmd))
+            .collect();
+        if commands.is_empty() {
+            self.toast = "没有可执行的快捷指令".into();
+            return;
+        }
+        let Some(total) = parse_loop_total(self.loop_total_input.read(cx).as_str()) else {
+            self.toast = format!("循环次数需为 1–{LOOP_MAX_TOTAL} 的整数");
+            return;
+        };
+        let first = commands[0].clone();
+        if let Err(error) = self.send_text_to(&session, &first, true) {
+            self.toast = format!("循环测试启动失败 · {error}");
+            return;
+        }
+        self.loop_done = 0;
+        self.loop_test = Some(LoopTest::new(session.clone(), commands, total, Instant::now()));
+        self.sessions.add_line(&session, LogDir::Sys, format!("开始循环测试 (1/{total})"), 0);
+        self.toast = format!("循环测试已开始 (1/{total})");
+    }
+
+    fn stop_loop_test(&mut self, reason: Option<String>) {
+        let Some(state) = self.loop_test.take() else {
+            return;
+        };
+        self.loop_done = state.round.saturating_sub(1);
+        let msg = match reason {
+            Some(detail) => format!("循环测试已停止 · {detail}"),
+            None => format!("循环测试已停止 ({}/{})", self.loop_done, state.total),
+        };
+        if self.sessions.name(&state.session).is_some() {
+            self.sessions.add_line(&state.session, LogDir::Sys, msg.clone(), 0);
+        }
+        self.toast = msg;
+    }
+
+    fn handle_loop_rx(&mut self, session: &str) -> bool {
+        let matches = self
+            .loop_test
+            .as_ref()
+            .is_some_and(|state| state.session == session && state.awaiting_rx);
+        if !matches {
+            return false;
+        }
+        let (target_session, step, prev_round, total) = {
+            let Some(state) = self.loop_test.as_mut() else { return false };
+            state.awaiting_rx = false;
+            let prev_round = state.round;
+            let total = state.total;
+            let target_session = state.session.clone();
+            let step = state.advance();
+            (target_session, step, prev_round, total)
+        };
+        match step {
+            LoopStep::Send { round, cmd } => {
+                if let Err(error) = self.send_text_to(&target_session, &cmd, true) {
+                    self.stop_loop_test(Some(error));
+                } else if let Some(state) = self.loop_test.as_mut() {
+                    state.sent_at = Instant::now();
+                    state.awaiting_rx = true;
+                    if round != prev_round {
+                        self.loop_done = prev_round;
+                    }
+                }
+                let _ = total;
+            }
+            LoopStep::Complete { total } => {
+                self.loop_test = None;
+                self.loop_done = total;
+                let msg = format!("循环测试已完成 ({total}/{total})");
+                if self.sessions.name(&target_session).is_some() {
+                    self.sessions.add_line(&target_session, LogDir::Sys, msg.clone(), 0);
+                }
+                self.toast = msg;
+            }
+        }
+        true
+    }
+
+    fn check_loop_timeout(&mut self) -> bool {
+        let timed_out = self
+            .loop_test
+            .as_ref()
+            .filter(|state| state.is_timed_out(Instant::now(), LOOP_RESPONSE_TIMEOUT))
+            .map(|state| (state.round, state.total, state.current_cmd().to_owned()));
+        let Some((round, total, cmd)) = timed_out else {
+            return false;
+        };
+        self.stop_loop_test(Some(format!(
+            "第 {round}/{total} 轮等待响应超时（>{}s）：{cmd}",
+            LOOP_RESPONSE_TIMEOUT.as_secs()
+        )));
+        true
+    }
+
+    fn finish_quick_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.quick_drag.take() else {
+            return;
+        };
+        if !drag.active {
+            return;
+        }
+        let Some(target_id) = drag.target_id else {
+            return;
+        };
+        let ids: Vec<&str> = self.quick_rows.iter().map(|row| row.id.as_str()).collect();
+        let Some((from, to)) = move_quick_index(&ids, &drag.row_id, &target_id) else {
+            return;
+        };
+        let row = self.quick_rows.remove(from);
+        self.quick_rows.insert(to, row);
+        self.select_quick_row(&drag.row_id, false);
+        self.sync_quick_commands(cx);
+    }
+
     fn quick_panel(&self, theme: &Palette, window: &mut Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let panel_width = self.right_width();
-        let table_width = self.quick_table_width();
         let data_col_width = self.quick_data_col_width();
         let data_text_width = self.quick_data_text_width();
+        self.quick_row_bounds.borrow_mut().clear();
+        let drag_state = self.quick_drag.as_ref().filter(|drag| drag.active).cloned();
+        let drag_index = drag_state
+            .as_ref()
+            .and_then(|drag| self.quick_rows.iter().position(|row| row.id == drag.row_id));
         let header = div()
             .w_full()
             .h(px(QUICK_TABLE_HEADER_H))
@@ -534,7 +742,6 @@ impl Studio {
             .text_size(px(11.5))
             .text_color(rgb(theme.t2))
             .font_family("Microsoft YaHei")
-            .rounded_t(px(7.))
             .child(
                 div()
                     .w(px(QUICK_NAME_COL))
@@ -592,6 +799,8 @@ impl Studio {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .border_b_1()
+                    .border_color(rgba(theme.line))
                     .text_size(px(12.))
                     .text_color(rgb(theme.t3))
                     .font_family("Microsoft YaHei")
@@ -599,7 +808,6 @@ impl Studio {
             );
         }
         for (index, row) in self.quick_rows.iter().enumerate() {
-            let is_last = index + 1 == row_count;
             let selected = self.quick_selected.contains(&row.id);
             let wrapped = wrap_quick_command(window, &quick_logical(row.input.read(cx).as_str()), font, font_size, data_text_width);
             let lines = wrapped.split('\n').count().max(1) as f32;
@@ -616,14 +824,16 @@ impl Studio {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .when(is_last, |btn| btn.rounded_br(px(7.)))
                 .text_color(rgb(if has_cmd { theme.acc } else { theme.t3 }))
                 .hover(|style| style.bg(rgb(theme.bg3)).text_color(rgb(theme.t1)))
                 .child(bolt_icon(
                     rgb(if has_cmd { theme.acc } else { theme.t3 }),
                     rgb(theme.t1),
                 ))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Left, cx.listener(|studio, _, _, cx| {
+                    studio.quick_drag = None;
+                    cx.stop_propagation();
+                }))
                 .on_click(cx.listener(move |studio, _, _, cx| {
                     let cmd = quick_logical(input.read(cx).as_str());
                     if quick_cmd_filled(&cmd) {
@@ -635,8 +845,19 @@ impl Studio {
                 }));
 
             let row_sel_id = row.id.clone();
+            let row_drag_id = row.id.clone();
+            let row_bound_id = row.id.clone();
+            let row_bounds = self.quick_row_bounds.clone();
             let name_sel_id = row.id.clone();
             let data_sel_id = row.id.clone();
+            let is_dragging_self = drag_state.as_ref().is_some_and(|drag| drag.row_id == row.id);
+            let drop_marker = drag_state.as_ref().zip(drag_index).and_then(|(drag, from_idx)| {
+                if drag.target_id.as_deref() == Some(row.id.as_str()) && drag.row_id != row.id {
+                    Some(from_idx > index)
+                } else {
+                    None
+                }
+            });
             let mut row_el = div()
                 .id(SharedString::from(format!("quick-row-{}", row.id)))
                 .relative()
@@ -645,9 +866,14 @@ impl Studio {
                 .flex_none()
                 .flex()
                 .items_stretch()
-                .when(!is_last, |r| r.border_b_1().border_color(rgba(theme.line)))
-                .when(is_last, |r| r.rounded_b(px(7.)))
-                .when(selected, |r| {
+                .border_b_1()
+                .border_color(rgba(theme.line))
+                .when(is_dragging_self, |r| {
+                    r.cursor_grabbing()
+                        .bg(rgba((theme.acc << 8) | 0x28))
+                        .opacity(0.75)
+                })
+                .when(!is_dragging_self && selected, |r| {
                     r.bg(rgba((theme.acc << 8) | 0x1A))
                         .child(
                             div()
@@ -659,14 +885,49 @@ impl Studio {
                                 .bg(rgb(theme.acc)),
                         )
                 })
-                .when(!selected, |r| {
+                .when(!is_dragging_self && !selected, |r| {
                     r.bg(rgb(theme.bg0)).hover(|style| style.bg(rgb(theme.bg1)))
                 })
+                .when_some(drop_marker, |r, on_top| {
+                    r.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .h(px(2.))
+                            .bg(rgb(theme.acc))
+                            .when(on_top, |bar| bar.top_0())
+                            .when(!on_top, |bar| bar.bottom_0()),
+                    )
+                })
+                .capture_any_mouse_down(cx.listener(move |studio, event: &gpui::MouseDownEvent, _, _| {
+                    if event.button != MouseButton::Left
+                        || event.modifiers.shift
+                        || studio.quick_rows.len() <= 1
+                    {
+                        return;
+                    }
+                    // 不阻断冒泡，普通短按仍正常选中与编辑；长按超过阈值后由 poll 激活拖动。
+                    studio.quick_drag = Some(QuickDrag {
+                        row_id: row_drag_id.clone(),
+                        start_pos: (event.position.x.as_f32(), event.position.y.as_f32()),
+                        pressed_at: Instant::now(),
+                        active: false,
+                        target_id: Some(row_drag_id.clone()),
+                    });
+                }))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |studio, event: &gpui::MouseDownEvent, _, cx| {
                     if studio.select_quick_row(&row_sel_id, event.modifiers.shift) {
                         cx.notify();
                     }
-                }));
+                }))
+                .on_prepaint(move |layout, _, _| {
+                    row_bounds.borrow_mut().push((
+                        row_bound_id.clone(),
+                        layout.bounds.top().as_f32(),
+                        layout.bounds.bottom().as_f32(),
+                    ));
+                });
 
             row_el = row_el
                 .child(
@@ -775,14 +1036,11 @@ impl Studio {
         }
 
         let table = div()
-            .w(px(table_width))
+            .w_full()
             .max_h_full()
             .flex()
             .flex_col()
-            .rounded(px(8.))
             .bg(rgb(theme.bg0))
-            .border_1()
-            .border_color(rgba(theme.line))
             .overflow_hidden()
             .child(header)
             .child(rows_body);
@@ -792,9 +1050,110 @@ impl Studio {
             .min_h(px(0.))
             .flex()
             .flex_col()
-            .px(px(12.))
-            .pt(px(8.))
             .child(table);
+
+        let running_loop = self.loop_test.as_ref().map(|state| (state.round, state.total));
+        let parsed_total = parse_loop_total(self.loop_total_input.read(cx).as_str());
+        let connected = self.focused_session().is_some_and(|session| self.links.contains_key(&session));
+        let has_command = self.quick_rows.iter().any(|row| quick_cmd_filled(row.input.read(cx).as_str()));
+        let can_start_loop = running_loop.is_none() && connected && has_command && parsed_total.is_some();
+        let (loop_current, loop_total_shown) = match running_loop {
+            Some((round, total)) => (round, total),
+            None => {
+                let total = parsed_total.unwrap_or(0);
+                (self.loop_done.min(total), total)
+            }
+        };
+        let loop_label = format!("循环测试 {loop_current}/{loop_total_shown}");
+        let (loop_bg, loop_border, loop_divider, loop_text) = if running_loop.is_some() {
+            (rgba((theme.acc << 8) | 0x22), rgba((theme.acc << 8) | 0x88), rgba((theme.acc << 8) | 0x55), rgb(theme.acc))
+        } else if can_start_loop {
+            (rgba((theme.acc << 8) | 0x16), rgba((theme.acc << 8) | 0x55), rgba((theme.acc << 8) | 0x44), rgb(theme.acc))
+        } else if parsed_total.is_none() {
+            (rgba((theme.err << 8) | 0x10), rgba((theme.err << 8) | 0x88), rgba((theme.err << 8) | 0x44), rgb(theme.t3))
+        } else {
+            (rgb(theme.bg2).into(), rgba(theme.line), rgba(theme.line), rgb(theme.t3))
+        };
+        let loop_btn = div()
+            .id("quick-loop-test")
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .font_family("Microsoft YaHei")
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .whitespace(gpui::WhiteSpace::Nowrap)
+            .text_color(loop_text)
+            .border_r_1()
+            .border_color(loop_divider)
+            .when(can_start_loop, |btn| {
+                btn.cursor_pointer()
+                    .hover(|style| style.bg(rgba((theme.acc << 8) | 0x26)))
+            })
+            .child(loop_icon(loop_text, loop_text, 13.))
+            .child(loop_label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(move |studio, _, _, cx| {
+                if !can_start_loop {
+                    return;
+                }
+                studio.start_loop_test(cx);
+                cx.notify();
+            }));
+
+        let loop_side = if running_loop.is_some() {
+            div()
+                .id("quick-loop-stop")
+                .w(px(LOOP_COUNT_CONTROL_W))
+                .h_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(rgb(theme.err))
+                .font_family("Microsoft YaHei")
+                .text_size(px(12.))
+                .line_height(px(20.))
+                .whitespace(gpui::WhiteSpace::Nowrap)
+                .hover(|style| style.bg(rgba((theme.err << 8) | 0x24)))
+                .child("停止")
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|studio, _, _, cx| {
+                    studio.stop_loop_test(None);
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            div()
+                .w(px(LOOP_COUNT_CONTROL_W))
+                .h_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    text_input("quick-loop-total")
+                        .state(self.loop_total_input.downgrade())
+                        .caret_color(gpui::rgb_to_hsla(rgb(theme.t1)))
+                        .w_full()
+                        .h(px(24.))
+                        .pl(px(10.))
+                        .pr(px(6.))
+                        .py(px(4.))
+                        .text_color(if parsed_total.is_some() { rgb(theme.t1) } else { rgb(theme.err) })
+                        .font_family(font)
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .whitespace(gpui::WhiteSpace::Nowrap)
+                        .overflow_hidden(),
+                )
+                .into_any_element()
+        };
 
         let selected_count = self
             .quick_rows
@@ -809,9 +1168,10 @@ impl Studio {
         };
         let delete_btn = div()
             .id("quick-delete-selected")
-            .w_full()
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
             .flex()
-            .flex_none()
             .items_center()
             .justify_center()
             .gap(px(6.))
@@ -848,8 +1208,26 @@ impl Studio {
                 cx.notify();
             }));
 
-        let add_row = bottom_action_button("quick-add-row", "添加一行")
+        let add_row = div()
+            .id("quick-add-row")
+            .flex_1()
+            .min_w(px(0.))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .font_family("Microsoft YaHei")
+            .text_size(px(12.))
+            .line_height(px(20.))
+            .whitespace(gpui::WhiteSpace::Nowrap)
             .bg(rgb(theme.bg3))
+            .text_color(rgb(theme.t1))
+            .hover(|style| style.bg(rgb(theme.bg2)))
+            .child(plus_icon(rgb(theme.t1)))
+            .child("添加一行")
             .on_click(cx.listener(|studio, _, _, cx| {
                 studio.add_quick_row(cx);
                 cx.notify();
@@ -863,6 +1241,28 @@ impl Studio {
                 (px(TITLE_CONTROL_SIZE), px(LOG_TOOLBAR_BOTTOM_PADDING)),
                 |anchor| (anchor.size.height, (content_bottom.get() - anchor.bottom()).max(px(0.))),
             );
+            let loop_row = div()
+                .w_full()
+                .h(button_height)
+                .flex_none()
+                .flex()
+                .items_stretch()
+                .rounded(px(6.))
+                .overflow_hidden()
+                .bg(loop_bg)
+                .border_1()
+                .border_color(loop_border)
+                .child(loop_btn)
+                .child(loop_side);
+            let action_row = div()
+                .w_full()
+                .h(button_height)
+                .flex_none()
+                .flex()
+                .items_stretch()
+                .gap(px(8.))
+                .child(delete_btn)
+                .child(add_row);
             div().size_full().flex().flex_col()
                 .child(list)
                 .child(
@@ -874,23 +1274,13 @@ impl Studio {
                         .flex()
                         .flex_col()
                         .gap(px(8.))
-                        .child(delete_btn.h(button_height))
-                        .child(add_row.h(button_height)),
+                        .child(loop_row)
+                        .child(action_row),
                 )
         }).flex_1().min_h(px(0.));
         side_panel(theme, panel_width)
             .id("quick-panel")
             .flex_col()
-            .child(
-                div()
-                    .h(px(36.))
-                    .flex_none()
-                    .px(px(12.))
-                    .flex()
-                    .items_center()
-                    .text_size(px(13.))
-                    .child("快捷指令"),
-            )
             .child(
                 div().id("quick-panel-content").flex().flex_col().flex_1().min_h(px(0.))
                     .on_prepaint(move |layout, _, _| {
@@ -919,6 +1309,11 @@ impl Studio {
             state.emplace("9000", cx);
             state
         });
+        let loop_total_input = cx.new(|cx| {
+            let mut state = EditableTextState::new(StringStorage::default(), cx);
+            state.emplace(&LOOP_DEFAULT_TOTAL.to_string(), cx);
+            state
+        });
         let sends = HashMap::from([(1, Self::pane_send(cx))]);
         let quick_rows = Self::quick_rows_from(cx, &settings.quick_commands, settings.font_size as f32);
         let subs = vec![
@@ -928,6 +1323,12 @@ impl Studio {
             }),
             cx.subscribe(&search, |studio, _, _: &TextChanged, cx| {
                 studio.log_sel = None;
+                cx.notify();
+            }),
+            cx.subscribe(&loop_total_input, |studio, _, _: &TextChanged, cx| {
+                if studio.loop_test.is_none() {
+                    studio.loop_done = 0;
+                }
                 cx.notify();
             }),
         ];
@@ -955,7 +1356,12 @@ impl Studio {
             quick_rows,
             quick_selected: HashSet::new(),
             quick_anchor: None,
+            quick_drag: None,
+            quick_row_bounds: Rc::default(),
             quick_reflowing: false,
+            loop_total_input,
+            loop_test: None,
+            loop_done: 0,
             font_open: !settings.font_collapsed,
             store,
             settings,
@@ -1144,10 +1550,22 @@ impl Studio {
                 self.sessions.record_rx_bytes(&id, &data);
                 let events = link.parser.push(&data);
                 self.apply_parse(&id, events);
+                if self.handle_loop_rx(&id) {
+                    dirty = true;
+                }
             }
             if let Some(error) = closed {
                 dirty = true;
                 self.auto_disconnect(&id, format!("{link_path} 已断开 · {error}"));
+            }
+        }
+        if self.check_loop_timeout() {
+            dirty = true;
+        }
+        if let Some(drag) = self.quick_drag.as_mut() {
+            if !drag.active && drag.pressed_at.elapsed() >= QUICK_DRAG_HOLD {
+                drag.active = true;
+                dirty = true;
             }
         }
         if self.last_tick.elapsed() >= Duration::from_secs(1) {
@@ -1187,6 +1605,9 @@ impl Studio {
         self.port_names.retain(|port| port != &link.path);
         if self.sessions.name(session).is_some() {
             self.sessions.add_line(session, LogDir::Sys, message.clone(), 0);
+        }
+        if self.loop_test.as_ref().is_some_and(|state| state.session == session) {
+            self.stop_loop_test(Some("连接已断开".into()));
         }
         self.sync_device_online();
         self.save();
@@ -1809,14 +2230,14 @@ impl Studio {
         self.settings.right_width.clamp(RIGHT_MIN_WIDTH, RIGHT_MAX_WIDTH)
     }
 
-    /// 快捷指令表格宽度：面板宽减去左右边框和列表内边距。
+    /// 快捷指令表格宽度：面板宽减去左右边框（表头与右侧卡片齐平）。
     fn quick_table_width(&self) -> f32 {
-        (self.right_width() - 2. - 24.).max(180.)
+        (self.right_width() - 2.).max(180.)
     }
 
     /// 快捷指令表格中「数据」列宽度（含右侧分隔线）。
     fn quick_data_col_width(&self) -> f32 {
-        (self.quick_table_width() - 2. - QUICK_NAME_COL - QUICK_SEND_COL).max(60.)
+        (self.quick_table_width() - QUICK_NAME_COL - QUICK_SEND_COL).max(60.)
     }
 
     /// 快捷指令表格中「数据」文本区宽度（扣除分隔线）。
@@ -1963,11 +2384,16 @@ impl Studio {
             self.toast = "还没有会话".into();
             return;
         };
+        if let Err(error) = self.send_text_to(&session, text, false) {
+            self.toast = error;
+        }
+    }
+
+    fn send_text_to(&mut self, session: &str, text: &str, require_link: bool) -> Result<(), String> {
         let opts = self.settings.send_opts.clone();
         let bytes = if opts.hex {
             let Some(bytes) = normalize_hex(text) else {
-                self.toast = "HEX 格式不正确".into();
-                return;
+                return Err("HEX 格式不正确".into());
             };
             bytes
         } else {
@@ -1978,19 +2404,24 @@ impl Studio {
             bytes
         };
         if bytes.is_empty() {
-            return;
+            return if require_link { Err("指令为空".into()) } else { Ok(()) };
+        }
+        if require_link && !self.links.contains_key(session) {
+            return Err("连接已断开".into());
         }
         if opts.echo {
             let shown = String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string();
-            self.sessions.add_line(&session, LogDir::Tx, shown, bytes.len());
+            self.sessions.add_line(session, LogDir::Tx, shown, bytes.len());
         }
-        self.sessions.push_tx(&session, bytes.len() as u64);
-        let write = self.links.get(&session).map(|link| link.host.write(&bytes));
+        self.sessions.push_tx(session, bytes.len() as u64);
+        let write = self.links.get(session).map(|link| link.host.write(&bytes));
         if let Some(Err(error)) = write {
-            self.toast = error;
-        } else if write.is_none() {
+            return Err(error);
+        }
+        if write.is_none() {
             self.toast = "未连接，已记入发送日志".into();
         }
+        Ok(())
     }
 
     fn split(&mut self, session: String, direction: SplitDirection, cx: &mut Context<Self>) {
@@ -2166,6 +2597,36 @@ impl Render for Studio {
                         }
                     }
                 }
+                if let Some(drag) = studio.quick_drag.clone() {
+                    if !pressed {
+                        studio.finish_quick_drag(cx);
+                        cx.notify();
+                    } else if !drag.active {
+                        let dx = event.position.x.as_f32() - drag.start_pos.0;
+                        let dy = event.position.y.as_f32() - drag.start_pos.1;
+                        if dx.hypot(dy) > QUICK_DRAG_CANCEL_DIST {
+                            // 阈值前移动鼠标视为在输入框内拖选文字，取消长按排序。
+                            studio.quick_drag = None;
+                        } else if drag.pressed_at.elapsed() >= QUICK_DRAG_HOLD {
+                            if let Some(state) = studio.quick_drag.as_mut() {
+                                state.active = true;
+                            }
+                            cx.notify();
+                        }
+                    } else {
+                        let next_target = quick_drop_target(
+                            &studio.quick_row_bounds.borrow(),
+                            event.position.y.as_f32(),
+                        )
+                        .or_else(|| Some(drag.row_id.clone()));
+                        if next_target != drag.target_id {
+                            if let Some(state) = studio.quick_drag.as_mut() {
+                                state.target_id = next_target;
+                            }
+                            cx.notify();
+                        }
+                    }
+                }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|studio, _, _, cx| {
                 let mut changed = false;
@@ -2175,6 +2636,10 @@ impl Render for Studio {
                 }
                 if studio.right_drag.is_some() {
                     studio.finish_right_drag();
+                    changed = true;
+                }
+                if studio.quick_drag.is_some() {
+                    studio.finish_quick_drag(cx);
                     changed = true;
                 }
                 if changed {
@@ -5171,6 +5636,17 @@ fn bin_icon(mark: gpui::Rgba, hover: gpui::Rgba, size: f32) -> gpui::Svg {
         .hover(move |style| style.text_color(hover))
 }
 
+// Solid round clockwise loop arrows (round/solid/arrows-rotate-cw-horizontal.svg).
+const LOOP_ICON_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" viewBox="0 0 24 24"><path fill="#000" d="M21.553 11.938a1 1 0 0 1 .896 1.093l-.053.438a10.5 10.5 0 0 1-15.674 7.607 11 11 0 0 1-1.126-.759l-2.389 2.39A1 1 0 0 1 1.5 22v-6.5l.005-.102A1 1 0 0 1 2.5 14.5H9a1 1 0 0 1 .707 1.707L7.024 18.89q.339.245.703.459a8.5 8.5 0 0 0 12.732-6.513l.015-.102c.1-.496.564-.846 1.079-.796m-.76-10.645A1 1 0 0 1 22.5 2v6.5a1 1 0 0 1-1 1H15a1 1 0 0 1-.707-1.707l2.682-2.683a8.5 8.5 0 0 0-13.442 6.152 1 1 0 0 1-1.993-.173 10.5 10.5 0 0 1 15.634-8.226c.43.244.84.52 1.23.819z"/></svg>"##;
+
+fn loop_icon(mark: gpui::Rgba, hover: gpui::Rgba, size: f32) -> gpui::Svg {
+    svg()
+        .data(LOOP_ICON_SVG)
+        .size(px(size))
+        .text_color(mark)
+        .hover(move |style| style.text_color(hover))
+}
+
 fn plus_icon(mark: gpui::Rgba) -> gpui::Div {
     div()
         .size(px(12.))
@@ -5233,6 +5709,46 @@ fn quick_selection_range(ids: &[&str], anchor: Option<&str>, target: &str) -> Ha
     selected
 }
 
+fn parse_loop_total(raw: &str) -> Option<u32> {
+    let value = raw.trim().parse::<u32>().ok()?;
+    if (1..=LOOP_MAX_TOTAL).contains(&value) {
+        Some(value)
+    } else {
+        None
+    }
+}
+
+fn move_quick_index(ids: &[&str], from_id: &str, to_id: &str) -> Option<(usize, usize)> {
+    if from_id == to_id {
+        return None;
+    }
+    let from = ids.iter().position(|id| *id == from_id)?;
+    let to = ids.iter().position(|id| *id == to_id)?;
+    Some((from, to))
+}
+
+fn quick_drop_target(bounds: &[(String, f32, f32)], y: f32) -> Option<String> {
+    let first = bounds.first()?;
+    if y <= first.1 {
+        return Some(first.0.clone());
+    }
+    let last = bounds.last()?;
+    if y >= last.2 {
+        return Some(last.0.clone());
+    }
+    if let Some((id, _, _)) = bounds.iter().find(|(_, top, bottom)| y >= *top && y <= *bottom) {
+        return Some(id.clone());
+    }
+    bounds
+        .iter()
+        .min_by(|a, b| {
+            let da = ((a.1 + a.2) * 0.5 - y).abs();
+            let db = ((b.1 + b.2) * 0.5 - y).abs();
+            da.total_cmp(&db)
+        })
+        .map(|(id, _, _)| id.clone())
+}
+
 fn next_quick_selection_after_delete(ids: &[&str], deleted: &HashSet<String>) -> Option<String> {
     let first_removed = ids.iter().position(|id| deleted.contains(*id))?;
     let remaining: Vec<&str> = ids.iter().copied().filter(|id| !deleted.contains(*id)).collect();
@@ -5285,9 +5801,60 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        next_quick_selection_after_delete, quick_cmd_filled, quick_logical,
-        quick_selection_range, Filters, LogDir, LogSelection, SessionStore, TextPoint,
+        move_quick_index, next_quick_selection_after_delete, parse_loop_total, quick_cmd_filled,
+        quick_drop_target, quick_logical, quick_selection_range, Filters, LogDir, LogSelection,
+        LoopStep, LoopTest, SessionStore, TextPoint,
     };
+
+    #[test]
+    fn quick_drag_helpers_resolve_target_and_move_indices() {
+        let bounds = vec![
+            ("q1".to_owned(), 40.0, 76.0),
+            ("q2".to_owned(), 76.0, 112.0),
+            ("q3".to_owned(), 112.0, 148.0),
+        ];
+        assert_eq!(quick_drop_target(&bounds, 10.0), Some("q1".into()));
+        assert_eq!(quick_drop_target(&bounds, 90.0), Some("q2".into()));
+        assert_eq!(quick_drop_target(&bounds, 200.0), Some("q3".into()));
+        assert_eq!(quick_drop_target(&[], 50.0), None);
+
+        let ids = ["q1", "q2", "q3"];
+        assert_eq!(move_quick_index(&ids, "q2", "q2"), None);
+        assert_eq!(move_quick_index(&ids, "q3", "q1"), Some((2, 0)));
+        assert_eq!(move_quick_index(&ids, "q1", "q3"), Some((0, 2)));
+        assert_eq!(move_quick_index(&ids, "missing", "q1"), None);
+    }
+
+    #[test]
+    fn parse_loop_total_enforces_positive_bounded_integer() {
+        assert_eq!(parse_loop_total("1"), Some(1));
+        assert_eq!(parse_loop_total(" 10 "), Some(10));
+        assert_eq!(parse_loop_total("9999"), Some(9999));
+        assert_eq!(parse_loop_total("0"), None);
+        assert_eq!(parse_loop_total("-3"), None);
+        assert_eq!(parse_loop_total("10000"), None);
+        assert_eq!(parse_loop_total("abc"), None);
+        assert_eq!(parse_loop_total(""), None);
+    }
+
+    #[test]
+    fn loop_test_advances_sequentially_and_detects_completion_and_timeout() {
+        let start = std::time::Instant::now();
+        let mut state = LoopTest::new(
+            "s1".into(),
+            vec!["cmd1".into(), "cmd2".into()],
+            2,
+            start,
+        );
+        assert_eq!(state.current_cmd(), "cmd1");
+        assert!(!state.is_timed_out(start + std::time::Duration::from_secs(4), std::time::Duration::from_secs(5)));
+        assert!(state.is_timed_out(start + std::time::Duration::from_secs(5), std::time::Duration::from_secs(5)));
+
+        assert_eq!(state.advance(), LoopStep::Send { round: 1, cmd: "cmd2".into() });
+        assert_eq!(state.advance(), LoopStep::Send { round: 2, cmd: "cmd1".into() });
+        assert_eq!(state.advance(), LoopStep::Send { round: 2, cmd: "cmd2".into() });
+        assert_eq!(state.advance(), LoopStep::Complete { total: 2 });
+    }
 
     #[test]
     fn quick_selection_range_covers_forward_and_backward_shift_clicks() {
