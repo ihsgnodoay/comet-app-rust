@@ -607,6 +607,15 @@ impl Studio {
         }
     }
 
+    fn clear_quick_selection(&mut self) -> bool {
+        if self.quick_selected.is_empty() && self.quick_anchor.is_none() {
+            return false;
+        }
+        self.quick_selected.clear();
+        self.quick_anchor = None;
+        true
+    }
+
     fn start_loop_test(&mut self, cx: &mut Context<Self>) {
         if self.loop_test.is_some() {
             return;
@@ -622,11 +631,12 @@ impl Studio {
         let commands: Vec<String> = self
             .quick_rows
             .iter()
+            .filter(|row| self.quick_selected.contains(&row.id))
             .map(|row| quick_logical(row.input.read(cx).as_str()))
             .filter(|cmd| quick_cmd_filled(cmd))
             .collect();
         if commands.is_empty() {
-            self.toast = "没有可执行的快捷指令".into();
+            self.toast = "请先选中要循环测试的指令".into();
             return;
         }
         let Some(total) = parse_loop_total(self.loop_total_input.read(cx).as_str()) else {
@@ -1054,6 +1064,7 @@ impl Studio {
         }
 
         let table = div()
+            .id("quick-table")
             .w_full()
             .max_h_full()
             .flex()
@@ -1061,20 +1072,29 @@ impl Studio {
             .rounded_t(px(9.))
             .bg(rgb(theme.bg0))
             .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(header)
             .child(rows_body);
 
         let list = div()
+            .id("quick-panel-space")
             .flex_1()
             .min_h(px(0.))
             .flex()
             .flex_col()
+            .on_mouse_down(MouseButton::Left, cx.listener(|studio, _, _, cx| {
+                if studio.clear_quick_selection() {
+                    cx.notify();
+                }
+            }))
             .child(table);
 
         let running_loop = self.loop_test.as_ref().map(|state| (state.round, state.total));
         let parsed_total = parse_loop_total(self.loop_total_input.read(cx).as_str());
         let connected = self.focused_session().is_some_and(|session| self.links.contains_key(&session));
-        let has_command = self.quick_rows.iter().any(|row| quick_cmd_filled(row.input.read(cx).as_str()));
+        let has_command = self.quick_rows.iter().any(|row| {
+            self.quick_selected.contains(&row.id) && quick_cmd_filled(row.input.read(cx).as_str())
+        });
         let can_start_loop = running_loop.is_none() && connected && has_command && parsed_total.is_some();
         let (loop_current, loop_total_shown) = match running_loop {
             Some((round, total)) => (round, total),
@@ -1247,6 +1267,7 @@ impl Studio {
             .hover(|style| style.bg(rgb(theme.bg2)))
             .child(plus_icon(rgb(theme.t1)))
             .child("添加一行")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|studio, _, _, cx| {
                 studio.add_quick_row(cx);
                 cx.notify();
@@ -1302,6 +1323,16 @@ impl Studio {
         side_panel(theme, panel_width)
             .id("quick-panel")
             .flex_col()
+            .on_key_down(cx.listener(|studio, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key.eq_ignore_ascii_case("escape")
+                    && !event.keystroke.modifiers.control
+                    && !event.keystroke.modifiers.alt
+                    && studio.clear_quick_selection()
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(
                 div().id("quick-panel-content").flex().flex_col().flex_1().min_h(px(0.))
                     .on_prepaint(move |layout, _, _| {
